@@ -14,6 +14,11 @@ namespace cAlgo.Robots
         [Parameter("Enable V73 Opportunity Universe", DefaultValue = false)]
         public bool EnableV73OpportunityUniverse { get; set; }
 
+        // Explicit, fail-closed research counterfactual only. Defaults to the
+        // original V73 eligibility semantics. Never a live-capital switch.
+        [Parameter("V74 Causal Pivot Age Research Only", DefaultValue = false)]
+        public bool EnableV74ResearchCausalPivotAge { get; set; }
+
         [Parameter("Enable V74 R17 Tick Research", DefaultValue = false)]
         public bool EnableV74R17TickResearch { get; set; }
 
@@ -171,6 +176,15 @@ namespace cAlgo.Robots
         // distinct matched geometries and distinct physical completion events.
         private readonly HashSet<string> _v74ResearchStageUnique = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> _v74ResearchPhysicalEvents = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<string,long> _v74ResearchScaleAging = new Dictionary<string,long>(StringComparer.Ordinal);
+        private void V74ResearchScaleAgeCount(int depth,string stage)
+        {
+            if(!EnableV73OpportunityUniverse)return;
+            string key=depth.ToString(CultureInfo.InvariantCulture)+"|"+stage;
+            long n;
+            _v74ResearchScaleAging.TryGetValue(key,out n);
+            _v74ResearchScaleAging[key]=n+1L;
+        }
 
         private void V74FamilyResearchCountOnce(PatternSignal s,string stage)
         {
@@ -191,6 +205,13 @@ namespace cAlgo.Robots
         private List<PatternSignal> V73BuildOpportunityPool(int m15Index,int defaultLimit)
         {
             var all=new List<PatternSignal>();
+            // Refuse to apply the new clock if the research expansion route can
+            // allocate capital. V51 protected-core admission remains untouched.
+            if(EnableV74ResearchCausalPivotAge && EnableV71ExpansionExecution)
+            {
+                Print("[V74-CAUSAL-PIVOT-AGE-BLOCKED] reason=RESEARCH_MODE_REQUIRES_NO_EXPANSION_EXECUTION");
+                return all;
+            }
             double atr=Atr(_m15Bars,14,m15Index);
             if(atr<=0)return all;
 
@@ -205,7 +226,17 @@ namespace cAlgo.Robots
                 for(int dPos=Math.Max(4,pivots.Count-24);dPos<pivots.Count;dPos++)
                 {
                     var d=pivots[dPos];
-                    if(m15Index-d.Index>10)continue;
+                    // Confirmed pivots become observable only after depth fully
+                    // completed M15 bars. D's own pivot timestamp remains the
+                    // *event* identity, never the time a decision was possible.
+                    int availableIndex=d.Index+depth;
+                    if(availableIndex>m15Index)continue;
+                    int pivotAgeBars=m15Index-d.Index;
+                    int confirmedAgeBars=m15Index-availableIndex;
+                    V74ResearchScaleAgeCount(depth,"D_PIVOT_CHECKS");
+                    if(pivotAgeBars>10)V74ResearchScaleAgeCount(depth,"LEGACY_10_BAR_REJECT");
+                    if(confirmedAgeBars>10)V74ResearchScaleAgeCount(depth,"CONFIRMED_10_BAR_REJECT");
+                    if((EnableV74ResearchCausalPivotAge?confirmedAgeBars:pivotAgeBars)>10)continue;
 
                     int c0=Math.Max(3,dPos-5);
                     for(int cPos=c0;cPos<dPos;cPos++)
@@ -242,7 +273,12 @@ namespace cAlgo.Robots
                                             continue;
                                         }
                                         V74FamilyResearchCount(profile.Name,"MATCH_PASS");
-                                        if(m15Index-d.Index>Math.Max(2,profile.MaxAgeM15Bars))
+                                        int familyAgeLimit=Math.Max(2,profile.MaxAgeM15Bars);
+                                        if(pivotAgeBars>familyAgeLimit)
+                                            V74ResearchScaleAgeCount(depth,"LEGACY_FAMILY_AGE_REJECT");
+                                        if(confirmedAgeBars>familyAgeLimit)
+                                            V74ResearchScaleAgeCount(depth,"CONFIRMED_FAMILY_AGE_REJECT");
+                                        if((EnableV74ResearchCausalPivotAge?confirmedAgeBars:pivotAgeBars)>familyAgeLimit)
                                         {
                                             V74FamilyResearchCount(profile.Name,"REJECT_AGE");
                                             continue;
@@ -300,6 +336,14 @@ namespace cAlgo.Robots
                 }
             }
             Print("[V74-FAMILY-PHYSICAL-UNIQUE] n={0} unit=direction_completion_time_d",_v74ResearchPhysicalEvents.Count);
+            Print("[V74-CAUSAL-PIVOT-AGE-MODE] enabled={0} execution={1} defaultLegacyPreserved={2}",
+                EnableV74ResearchCausalPivotAge,EnableV71ExpansionExecution,!EnableV74ResearchCausalPivotAge);
+            foreach(var kv in _v74ResearchScaleAging.OrderBy(k=>k.Key))
+            {
+                int cut=kv.Key.IndexOf('|');
+                Print("[V74-CAUSAL-SCALE-FUNNEL] depth={0} stage={1} checks={2}",
+                    kv.Key.Substring(0,cut),kv.Key.Substring(cut+1),kv.Value);
+            }
             foreach(var kv in _v74FamilyResearchFunnel.Where(k=>k.Key.Contains("|REJECT_")).OrderBy(k=>k.Key))
             {
                 int cut=kv.Key.IndexOf('|');
