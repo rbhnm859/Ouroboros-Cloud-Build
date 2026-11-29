@@ -36,6 +36,27 @@ jobs:
           if not isinstance(a,list):
               print('[FR5-ACCOUNT-DIAG] BLOCKED: accounts response is not list')
               raise SystemExit(70)
+          # Aggregate flags only. Never display Number, Id, name or email.
+          def lev500(x):
+              try: return int(x.get('Leverage',-1))==500
+              except (ValueError,TypeError): return False
+          def fx(x): return str(x.get('Broker','')).lower()=='fxpro'
+          def demo(x): return x.get('Live') is False
+          def usd(x): return str(x.get('DepositCurrency','')).upper()=='USD'
+          def likely_fx(x): return 'fxpro' in str(x.get('Broker','')).lower()
+          summary={
+              'visible':len(a),
+              'broker_exact_fxpro':sum(fx(x) for x in a),
+              'broker_contains_fxpro':sum(likely_fx(x) for x in a),
+              'live_flag_false':sum(demo(x) for x in a),
+              'currency_usd':sum(usd(x) for x in a),
+              'leverage_500':sum(lev500(x) for x in a),
+              'demo_usd_500':sum(demo(x) and usd(x) and lev500(x) for x in a),
+              'fxpro_demo_usd':sum(fx(x) and demo(x) and usd(x) for x in a),
+              'fxpro_demo_usd_500':sum(fx(x) and demo(x) and usd(x) and lev500(x) for x in a),
+              'fxpro_alias_demo_usd_500':sum(likely_fx(x) and demo(x) and usd(x) and lev500(x) for x in a)
+          }
+          print('[FR5-ACCOUNT-AGGREGATE] '+json.dumps(summary,sort_keys=True))
           expected=os.environ['CTRADER_ACCOUNT'].strip()
           matched=[x for x in a if str(x.get('Number',''))==expected or str(x.get('Id',''))==expected]
           print('[FR5-ACCOUNT-DIAG] accounts_visible='+str(len(a))+
