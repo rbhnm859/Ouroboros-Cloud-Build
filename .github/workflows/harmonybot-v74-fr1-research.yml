@@ -5,6 +5,9 @@ on:
     branches: ['research/v74-family-dual-horizon-fr1']
     paths:
       - 'HarmonyBot-V71/src/Architecture/HarmonyBotV71.V73OpportunityUniverse.cs'
+      - 'HarmonyBot-V71/src/Architecture/HarmonyBotV74.R18OutcomeEngine.cs'
+      - 'HarmonyBot-V71/src/Architecture/HarmonyBotV74.FR5NativeCausalShadow.cs'
+      - 'HarmonyBot-V71/tools/run_backtest.sh'
       - 'HarmonyBot-V71/tools/validate_harmonic_fixtures.py'
       - 'HarmonyBot-V74/fr1/**'
       - '.github/workflows/harmonybot-v74-fr1-research.yml'
@@ -29,6 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s HarmonyBot-V74/fr1 -p 'test_*.py' -v
+          test -f HarmonyBot-V71/src/Architecture/HarmonyBotV74.FR5NativeCausalShadow.cs
           python3 HarmonyBot-V74/fr1/fr4_10000_fault_injections.py
           python3 - <<'PY'
           import json,pathlib

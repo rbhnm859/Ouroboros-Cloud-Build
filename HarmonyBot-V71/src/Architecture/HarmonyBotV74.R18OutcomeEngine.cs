@@ -30,6 +30,10 @@ namespace cAlgo.Robots
             public double EntrySpreadPips;
             public bool MinCapitalFeasible;
             public bool Resolved;
+            // Shadow audit-only state. Never governs the R18 outcome or capital.
+            public DateTime Fr5PriorQuoteUtc;
+            public bool Fr5FirstQuoteObserved;
+            public string Fr5LastWarning;
         }
 
         // Lifetime keys preserve exact once-per-action semantics. Only live actions
@@ -74,6 +78,7 @@ namespace cAlgo.Robots
         private void V74R18Emit(V74R18OutcomeTracker t,string cause,double exitPx,DateTime utc,bool executed)
         {
             if(t==null||t.Resolved)return;
+            if(EnableV74FR5NativeShadowAudit) V74FR5CompareExit(t,cause,executed);
             t.Resolved=true;
             _v74R18Resolved++;
 
@@ -212,6 +217,8 @@ namespace cAlgo.Robots
             for(int j=_v74R18Active.Count-1;j>=0;j--)
             {
                 var t=_v74R18Active[j];
+                if(EnableV74FR5NativeShadowAudit&&!t.Resolved)
+                    V74FR5AuditTick(t,now,bid,ask);
                 if(!t.Resolved&&now>t.DecisionUtc)
                 {
                     double exitPx=t.Direction==TradeDirection.Buy?bid:ask;
@@ -263,6 +270,7 @@ namespace cAlgo.Robots
                 if(!t.Resolved)V74R18Emit(t,"CENSORED",V74R18ExitPrice(t.Direction),now,true);
                 _v74R18Active.RemoveAt(j);
             }
+            if(EnableV74FR5NativeShadowAudit) V74FR5Seal();
             V74R15ResearchPrint(
                 "[V74-R18-SUMMARY] schema=V74_R18_OUTCOME_V1 registered={0} resolved={1} nofill={2} censored={3} divergence={4} burnedUsed=false validationUsed=false freshUsed=false",
                 _v74R18Registered,_v74R18Resolved,_v74R18NoFill,_v74R18Censored,_v74R18Divergence);
