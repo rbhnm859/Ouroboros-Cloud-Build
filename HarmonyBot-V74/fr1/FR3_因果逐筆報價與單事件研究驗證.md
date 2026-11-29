@@ -14,3 +14,9 @@
 **驗收方式**：本機先確認 22/22 正反例通過；接著在獨立 GitHub Actions 既有輕量工作中回歸全部測試與 .NET 8 編譯。最後需有可信市場來源和 FxPro/cTrader 執行價差對照後，才可真正驗收策略效果。
 
 風控與授權：不得修改 V74 年度 Gate、不得提前加入 V77 Grid、不得實盤、不得增加付費服務、不得修改正式分支、不得自動合併。
+
+## FR3 第二輪風險修正
+- 任何已實際發生風險預算超限的研究回放，立刻讓後續候選判為 `REJECT(PRIOR_RISK_BUDGET_BREACH)`。這不是停損幅度放寬，而是交易中止的研究治理訊號。
+- 下一筆交易若未使用上一筆「事前淨值＋已模擬淨盈虧」得到的最新淨值，判為 `REJECT(ACCOUNT_EQUITY_SNAPSHOT_NOT_RECONCILED)`，不默默重用過期風險預算。
+- 原有 `CUSTODY_PINNED` 標籤改為 `HASH_DECLARED_UNVERIFIED`：提供 SHA256 字串本身不代表有檢驗來源位元組或券商成交。所有輸出繼續強制 `eligible_for_formal_gate=False`。
+- 本機新增四項故障注入與資金銜接測試，總計 26／26 通過；仍應以 GitHub CI 重新驗證完整研究程式。

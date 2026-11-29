@@ -57,9 +57,9 @@ class Ticket:
             raise ReplayContractError('entry must expire before forced exit')
         if not isinstance(self.priority, int) or isinstance(self.priority, bool) or self.priority < 0:
             raise ReplayContractError('unregistered negative/invalid selection priority')
-        if self.source_kind not in ('SYNTHETIC','SOURCE_UNVERIFIED','CUSTODY_PINNED'):
+        if self.source_kind not in ('SYNTHETIC','SOURCE_UNVERIFIED','HASH_DECLARED_UNVERIFIED'):
             raise ReplayContractError('unknown source type')
-        if self.source_kind == 'CUSTODY_PINNED':
+        if self.source_kind == 'HASH_DECLARED_UNVERIFIED':
             if not isinstance(self.source_sha256,str) or not re.fullmatch('[0-9a-f]{64}',self.source_sha256):
                 raise ReplayContractError('missing pinned source sha256')
         elif self.source_sha256 is not None:
@@ -218,7 +218,8 @@ def replay_portfolio(candidates: Sequence[Ticket], ticks: Sequence[Quote]):
     ordered=sorted(items,key=lambda t:(utc(t.proposal.decision_at),t.proposal.event_id,t.priority,t.proposal.family,t.proposal.horizon))
     seen=set()
     active_until=None
-    unresolved=False
+    halt_reason=None
+    expected_equity=None
     results=[]
     for t in ordered:
         p=t.proposal
@@ -226,17 +227,24 @@ def replay_portfolio(candidates: Sequence[Ticket], ticks: Sequence[Quote]):
             results.append(_result(t,'REJECT','ALTERNATE_HYPOTHESIS_SAME_EVENT'))
             continue
         seen.add(p.event_id)
-        if unresolved:
-            results.append(_result(t,'REJECT','PRIOR_BASKET_OUTCOME_UNRESOLVED'))
+        if halt_reason is not None:
+            results.append(_result(t,'REJECT',halt_reason))
             continue
         if active_until is not None and utc(p.decision_at)<active_until:
             results.append(_result(t,'DEFER','ONE_ACTIVE_BASKET'))
+            continue
+        if expected_equity is not None and value(p.equity_usd)!=expected_equity:
+            halt_reason='ACCOUNT_EQUITY_SNAPSHOT_NOT_RECONCILED'
+            results.append(_result(t,'REJECT',halt_reason))
             continue
         r=replay(t,ticks)
         results.append(r)
         if r.entry_at is not None:
             if r.exit_at is None:
-                unresolved=True
+                halt_reason='PRIOR_BASKET_OUTCOME_UNRESOLVED'
             else:
                 active_until=r.exit_at
+                expected_equity=value(p.equity_usd)+r.net_usd
+                if r.risk_budget_breached:
+                    halt_reason='PRIOR_RISK_BUDGET_BREACH'
     return tuple(results)

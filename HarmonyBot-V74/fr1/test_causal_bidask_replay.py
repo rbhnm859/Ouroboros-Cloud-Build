@@ -74,7 +74,7 @@ class FirstPassageTests(unittest.TestCase):
         self.assertEqual(r.outcome,'AMBIGUOUS')
         self.assertEqual(r.reason,'UNOBSERVED_PRICE_PATH_TICK_GAP')
     def test_source_claim_requires_provenance(self):
-        with self.assertRaises(ReplayContractError):ticket(source_kind='CUSTODY_PINNED')
+        with self.assertRaises(ReplayContractError):ticket(source_kind='HASH_DECLARED_UNVERIFIED')
     def test_shared_one_basket_across_horizons(self):
         p=proposal(horizon='WEEK',event_id='LONG',decision_at=T,broker_horizon_close_at=T+timedelta(days=2))
         j=ticket(p,force=180)
@@ -88,6 +88,30 @@ class FirstPassageTests(unittest.TestCase):
     def test_unresolved_basket_blocks_all_later(self):
         x=ticket();y=ticket(proposal(event_id='LATER',decision_at=T+timedelta(minutes=1)))
         a=replay_portfolio([x,y],[tick(0,'1500'),tick(1,'1500.1')]);self.assertEqual([r.outcome for r in a],['CENSORED','REJECT'])
+    def test_declared_digest_never_promotes_to_broker_verified(self):
+        r=replay(ticket(source_kind='HASH_DECLARED_UNVERIFIED',source_sha256='a'*64),
+                 [tick(0,'1500'),tick(1,'1504.2')])
+        self.assertFalse(r.eligible_for_formal_gate)
+        self.assertFalse(r.executable_broker_fill_verified)
+    def test_risk_breach_halts_later_trades(self):
+        a=ticket();b=ticket(proposal(event_id='LATER',decision_at=T+timedelta(minutes=2)))
+        results=replay_portfolio([a,b],[tick(0,'1500'),tick(1,'1496'),tick(2,'1500')])
+        self.assertEqual(results[0].outcome,'SL_FIRST')
+        self.assertTrue(results[0].risk_budget_breached)
+        self.assertEqual(results[1].reason,'PRIOR_RISK_BUDGET_BREACH')
+    def test_stale_equity_snapshot_blocks_second_trade(self):
+        a=ticket();b=ticket(proposal(event_id='LATER',decision_at=T+timedelta(minutes=2)))
+        results=replay_portfolio([a,b],[tick(0,'1500'),tick(1,'1504.2'),tick(2,'1500')])
+        self.assertEqual(results[0].outcome,'TP_FIRST')
+        self.assertEqual(results[1].reason,'ACCOUNT_EQUITY_SNAPSHOT_NOT_RECONCILED')
+    def test_reconciled_equity_allows_second_ticket(self):
+        a=ticket()
+        first=replay(a,[tick(0,'1500'),tick(1,'1504.2')])
+        updated=D('1000')+first.net_usd
+        b=ticket(proposal(event_id='LATER',decision_at=T+timedelta(minutes=2),
+                          equity_usd=updated))
+        result=replay_portfolio([a,b],[tick(0,'1500'),tick(1,'1504.2'),tick(2,'1500'),tick(3,'1504.2')])
+        self.assertEqual([r.outcome for r in result],['TP_FIRST','TP_FIRST'])
     def test_episode_must_expire_before_forced_close(self):
         with self.assertRaises(ReplayContractError):ticket(force=2)
 
