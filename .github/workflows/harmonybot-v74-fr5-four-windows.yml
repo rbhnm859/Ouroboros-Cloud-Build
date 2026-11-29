@@ -1,0 +1,165 @@
+name: HarmonyBot V74 FR5 Causal Shadow 1D 7D 6M 1Y Demo Research
+
+# Research branch ONLY: real FxPro DEMO cTrader CLI *backtests*, never live.
+# Abort on bad source SHA, missing secrets, account mismatch, tick gaps / no
+# custody or any failed stage. Existing algo reused (do not rebuild).
+on:
+  push:
+    branches: ['research/v74-family-dual-horizon-fr1']
+    paths:
+      - '.github/workflows/harmonybot-v74-fr5-four-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: v74-fr5-demo-research-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  four_windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify research-only immutable source & prior successful artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="de67a4ed7eaa3fdcef7490423d1088a102c2c31b"
+          SOURCE_RUN="46312962208"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          git cat-file -e "$SOURCE_SHA^{commit}"
+          git diff --exit-code "$SOURCE_SHA" HEAD -- HarmonyBot-V71 HarmonyBot-V74
+          gh api "repos/${{ github.repository }}/actions/runs/$SOURCE_RUN" > /tmp/fr5-source.json
+          gh api "repos/${{ github.repository }}/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > /tmp/fr5-artifacts.json
+          python3 - <<'PY'
+          import json,sys
+          run=json.load(open('/tmp/fr5-source.json'))
+          arts=json.load(open('/tmp/fr5-artifacts.json'))['artifacts']
+          good=[a for a in arts if a['name']=='v74-fr1-readonly-compiled' and not a['expired']]
+          if (run['head_sha'],run['conclusion'],run['status'])!=(
+              'de67a4ed7eaa3fdcef7490423d1088a102c2c31b','success','completed'
+          ) or len(good)!=1 or good[0]['id']!=15330473462 or (
+              good[0]['digest']!='sha256:c25b4a2721682912cbb1baa3aa365267de8dd25d762d6472e230217fd2b4f3d8'
+          ):
+              raise SystemExit('[FR5-STOP] compiled source artifact identity mismatch')
+          print('[FR5-SOURCE] pinned native source and immutable artifact PASS')
+          PY
+          grep -q 'm.get.*Live.*is not False' HarmonyBot-V71/tools/run_backtest.sh
+          grep -q 'EnableV74FR5NativeShadowAudit' HarmonyBot-V71/tools/run_backtest.sh
+          grep -q 'DefaultValue = false' HarmonyBot-V71/src/Architecture/HarmonyBotV74.FR5NativeCausalShadow.cs
+          echo "[FR5-SAFETY] FxPro DEMO verifier and shadow-default-off PASS"
+      - name: Download previously compiled cTrader algo (no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: v74-fr1-readonly-compiled
+          run-id: 46312962208
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          path: compiled
+      - name: Prepare exactly one pinned algo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t ALGOS < <(find compiled -type f -name '*.algo')
+          test "${#ALGOS[@]}" -eq 1
+          mkdir -p HarmonyBot-V71/shadow-bt/seal/algo
+          cp "${ALGOS[0]}" HarmonyBot-V71/shadow-bt/seal/algo/HarmonyBot_V71_Protected_Champion_Core_Incremental_Alpha.algo
+          sha256sum HarmonyBot-V71/shadow-bt/seal/algo/*.algo > HarmonyBot-V71/shadow-bt/algo.sha256
+          chmod +x HarmonyBot-V71/tools/run_backtest.sh
+      - name: Execute four DEV windows sequentially using verified FxPro DEMO
+        shell: bash
+        timeout-minutes: 155
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          cd HarmonyBot-V71/shadow-bt
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
+            echo '[FR5-BLOCKED] missing authorized cTrader Demo secrets'; exit 51;
+          }
+          # All intervals use DEV-only 2019 and a 2020 endpoint. Not burned 2021-23.
+          # Start is earlier than evaluation time to provide indicator warm-up.
+          for WIN in D1 D7 M6 Y1; do
+            case "$WIN" in
+              D1) START=04/03/2019; EVAL=2019-03-05T00:00:00Z; END=06/03/2019; CAP=900;;
+              D7) START=04/03/2019; EVAL=2019-03-05T00:00:00Z; END=12/03/2019; CAP=1200;;
+              M6) START=02/01/2019; EVAL=2019-01-09T00:00:00Z; END=09/07/2019; CAP=2700;;
+              Y1) START=02/01/2019; EVAL=2019-01-09T00:00:00Z; END=09/01/2020; CAP=4500;;
+              *) exit 70;;
+            esac
+            NAME="FR5-DEMO-$WIN"
+            echo "[FR5-WINDOW-START] $WIN start=$START evaluation=$EVAL end=$END"
+            RUN_NAME="$NAME" START_DATE="$START" EVAL_DATE="$EVAL" END_DATE="$END" BALANCE=10000 \
+              EXPSHADOW=false EXPEXEC=false EXPGRID=false EXPADAPRISK=false \
+              V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
+              V72HCOG=false V72HCAP=false V74EXTERNAL=false V74EMBEDDED=false \
+              V73UNIVERSE=true V74R17TICK=true V74R18OUTCOME=true V74FR5SHADOW=true \
+              BACKTEST_DATA_MODE=ticks IMMUTABLE_DATA=false BACKTEST_TIMEOUT_SECONDS="$CAP" \
+              ../tools/run_backtest.sh
+            LOG="seal/logs/$NAME-R15.log"
+            JSON="seal/reports/$NAME.json"
+            test -s "$LOG" && test -s "$JSON"
+            grep -q '^\[V74-FR5-SHADOW-SUMMARY\] schema=V74_FR5_SHADOW_V1 ' "$LOG"
+            grep -q '^\[V74-R18-SUMMARY\] schema=V74_R18_OUTCOME_V1 ' "$LOG"
+            grep -q '^\[V74-R15-EVIDENCE-END\] schema=V74_R15_EVIDENCE_V3 ' "$LOG"
+            DATA_FILES=$(find seal/data -type f | wc -l | tr -d ' ')
+            test "$DATA_FILES" -gt 0 || { echo '[FR5-BLOCKED] no cached server ticks'; exit 72; }
+            mkdir -p "outputs/$WIN"
+            grep '^\[V74-FR5-SHADOW-SUMMARY\]' "$LOG" > "outputs/$WIN/FR5_NATIVE_SHADOW.txt"
+            grep '^\[V74-R18-SUMMARY\]' "$LOG" > "outputs/$WIN/R18_BASELINE_RESEARCH.txt"
+            cp "$JSON" "outputs/$WIN/ctrader_report.json"
+            cp "$LOG" "outputs/$WIN/native_research.log"
+            sha256sum "$JSON" "$LOG" > "outputs/$WIN/evidence.sha256"
+            (cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) > "outputs/$WIN/tick_cache_sha256.txt"
+            echo "[FR5-WINDOW-PASS] $WIN research-only: report, chronology and custody exist"
+          done
+      - name: Produce honest four-window manifest
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,pathlib
+          root=pathlib.Path('HarmonyBot-V71/shadow-bt/outputs')
+          result={}
+          for w in ('D1','D7','M6','Y1'):
+              p=root/w
+              item={'status':'BLOCKED' if not (p/'ctrader_report.json').is_file() else 'RUNTIME_RESEARCH_COMPLETE',
+                    'formal_gate_eligible':False,'native_core_replaced':False,
+                    'broker_fill_ack_verified':False}
+              if (p/'ctrader_report.json').is_file():
+                  m=json.loads((p/'ctrader_report.json').read_text(encoding='utf-8-sig')).get('main',{})
+                  item['reported_main']={k:v for k,v in m.items() if k in ('netProfit','endingEquity','maxDrawdown','totalTrades','winningTrades','losingTrades')}
+                  item['fr5_shadow']=(p/'FR5_NATIVE_SHADOW.txt').read_text(errors='replace').strip()
+                  item['legacy_r18']=(p/'R18_BASELINE_RESEARCH.txt').read_text(errors='replace').strip()
+                  item['tick_cache_sha256']=(p/'tick_cache_sha256.txt').read_text().split()[0]
+              result[w]=item
+          root.mkdir(parents=True,exist_ok=True)
+          (root/'FR5_4_WINDOW_MANIFEST.json').write_text(json.dumps({
+              'schema':'V74_FR5_NATIVE_SHADOW_FOUR_WINDOW_DEV_V1',
+              'source_sha':'de67a4ed7eaa3fdcef7490423d1088a102c2c31b',
+              'compile_run':46312962208,
+              'windows':result,
+              'comparison':'same old native capital path, FR5 observer only; no alpha improvement inferred',
+              'data_is_dev_2019_2020':True,'burned_2021_2023_used':False,
+              'live_orders':False,'official_core_modified':False,'formal_v74_accepted':False
+          },indent=2,ensure_ascii=False))
+          print(json.dumps({k:v['status'] for k,v in result.items()}))
+          PY
+      - name: Upload minimal research evidence only, never credentials or tick-cache
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v74-fr5-demo-four-window-evidence
+          path: HarmonyBot-V71/shadow-bt/outputs/
+          retention-days: 14
