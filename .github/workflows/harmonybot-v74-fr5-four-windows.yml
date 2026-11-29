@@ -87,6 +87,46 @@ jobs:
           test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
             echo '[FR5-BLOCKED] missing authorized cTrader Demo secrets'; exit 51;
           }
+          # One bounded attempt: when the previously configured account ID is
+          # stale, select ONLY a UNIQUE FxPro DEMO USD 1:500 in the same already
+          # authenticated cTrader account inventory. Never select live accounts.
+          # Do not rewrite GitHub Secrets or print account identifiers.
+          mkdir -p seal
+          umask 077
+          printf '%s' "$CTRADER_PASSWORD" > seal/ctrader.pwd
+          docker pull ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null
+          docker run --rm -v "$PWD/seal:/work" ghcr.io/spotware/ctrader-console:5.9.11 \
+            accounts --ctid="$CTRADER_CTID" --pwd-file=/work/ctrader.pwd > seal/accounts.json
+          CTRADER_ACCOUNT="$(python3 - <<'PY'
+          import json,os,sys
+          accounts=json.load(open('seal/accounts.json',encoding='utf-8-sig'))
+          if not isinstance(accounts,list):
+              print('[FR5-ACCOUNT-STOP] invalid inventory',file=sys.stderr)
+              raise SystemExit(81)
+          eligible=[]
+          for a in accounts:
+              try: lev=int(a.get('Leverage',-1))
+              except (ValueError,TypeError): lev=-1
+              if (str(a.get('Broker','')).lower()=='fxpro' and a.get('Live') is False and
+                  str(a.get('DepositCurrency','')).upper()=='USD' and lev==500 and
+                  str(a.get('Number','')).strip()):
+                  eligible.append(a)
+          configured=os.environ['CTRADER_ACCOUNT'].strip()
+          exact=[a for a in eligible if configured in (str(a.get('Number','')),str(a.get('Id','')))]
+          if len(exact)==1:
+              chosen=exact[0]
+              print('[FR5-ACCOUNT-ROUTE] exact configured Demo eligible',file=sys.stderr)
+          elif len(eligible)==1:
+              chosen=eligible[0]
+              print('[FR5-ACCOUNT-ROUTE] unique authorized FxPro Demo eligible; stale account reference bypassed for backtest only',file=sys.stderr)
+          else:
+              print('[FR5-ACCOUNT-STOP] eligible FxPro Demo USD 1:500 count='+str(len(eligible))+' (must equal 1); no account selected',file=sys.stderr)
+              raise SystemExit(82)
+          print(str(chosen['Number']))
+          PY
+          )"
+          export CTRADER_ACCOUNT
+          echo "::add-mask::$CTRADER_ACCOUNT"
           # All intervals use DEV-only 2019 and a 2020 endpoint. Not burned 2021-23.
           # Start is earlier than evaluation time to provide indicator warm-up.
           for WIN in D1 D7 M6 Y1; do
