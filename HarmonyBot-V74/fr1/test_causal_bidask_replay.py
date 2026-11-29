@@ -19,7 +19,7 @@ def proposal(**kw):
     return Proposal(**x)
 
 def tick(n,b,a=None):
-    b=D(str(b));return Quote(T+timedelta(minutes=n),b,b+D('.1') if a is None else D(str(a)))
+    b=D(str(b));return Quote(T+timedelta(minutes=n,seconds=1),b,b+D('.1') if a is None else D(str(a)))
 
 def ticket(p=None,force=60,**kw):
     return Ticket(p or proposal(),T+timedelta(minutes=force),**kw)
@@ -112,6 +112,53 @@ class FirstPassageTests(unittest.TestCase):
                           equity_usd=updated))
         result=replay_portfolio([a,b],[tick(0,'1500'),tick(1,'1504.2'),tick(2,'1500'),tick(3,'1504.2')])
         self.assertEqual([r.outcome for r in result],['TP_FIRST','TP_FIRST'])
+    def test_decision_tick_cannot_be_used_for_instant_entry(self):
+        same=Quote(T,D('1500'),D('1500.1'))
+        later=Quote(T+timedelta(seconds=10),D('1504.2'),D('1504.3'))
+        r=replay(ticket(),[same,later])
+        self.assertNotEqual(r.outcome,'TP_FIRST')
+        self.assertIsNone(r.entry_at)
+    def test_post_force_tick_cannot_be_reclassified_as_tp(self):
+        q=[tick(i,'1500') for i in range(60)]
+        q.append(Quote(T+timedelta(minutes=59,seconds=50),D('1500'),D('1500.1')))
+        q.append(Quote(T+timedelta(minutes=60,seconds=30),D('1504.5'),D('1504.6')))
+        r=replay(ticket(),q)
+        self.assertEqual(r.outcome,'TIME_EXIT')
+        self.assertNotEqual(r.outcome,'TP_FIRST')
+    def test_bracket_and_force_exit_same_timestamp_ambiguous(self):
+        q=[tick(i,'1500') for i in range(60)]
+        q.append(Quote(T+timedelta(minutes=60),D('1504.5'),D('1504.6')))
+        r=replay(ticket(),q)
+        self.assertEqual(r.outcome,'AMBIGUOUS')
+        self.assertEqual(r.reason,'BRACKET_AND_FORCE_EXIT_SAME_TIMESTAMP')
+    def test_portfolio_max_drawdown_halts_after_accumulated_small_losses(self):
+        quotes=[]
+        for i in range(70):
+            quotes.extend([tick(i*2,'1500'),tick(i*2+1,'1499')])
+        equity=D('1000'); tickets=[]
+        for i in range(70):
+            dt=T+timedelta(minutes=i*2)
+            p=proposal(event_id=f'LOSS-{i}',available_at=T,decision_at=dt,
+                       expires_at=dt+timedelta(minutes=1),equity_usd=equity)
+            tx=Ticket(p,dt+timedelta(minutes=90))
+            result=replay(tx,quotes)
+            if result.net_usd is None:
+                break
+            tickets.append(tx)
+            equity+=result.net_usd
+        res=replay_portfolio(tickets,quotes)
+        self.assertTrue(any(r.reason=='PORTFOLIO_MAX_DRAWDOWN_BREACH' for r in res))
+        self.assertFalse(any(r.eligible_for_formal_gate for r in res))
+    def test_same_timestamp_previous_close_and_next_decision_defers(self):
+        a=ticket()
+        q=[tick(0,'1500'),tick(1,'1504.2'),tick(2,'1500'),tick(3,'1504.2')]
+        first=replay(a,q)
+        second_decision=first.exit_at
+        b=ticket(proposal(event_id='NEXT',decision_at=second_decision,
+                          expires_at=second_decision+timedelta(minutes=3),
+                          equity_usd=D('1000')+first.net_usd))
+        results=replay_portfolio([b,a],q)
+        self.assertEqual([r.outcome for r in results],['TP_FIRST','DEFER'])
     def test_episode_must_expire_before_forced_close(self):
         with self.assertRaises(ReplayContractError):ticket(force=2)
 

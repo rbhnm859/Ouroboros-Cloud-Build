@@ -29,6 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s HarmonyBot-V74/fr1 -p 'test_*.py' -v
+          python3 HarmonyBot-V74/fr1/fr4_10000_fault_injections.py
           python3 - <<'PY'
           import json,pathlib
           d=json.loads(pathlib.Path('HarmonyBot-V74/fr1/RESEARCH_LOCK.json').read_text())

@@ -134,7 +134,8 @@ def replay(t: Ticket, ticks: Sequence[Quote]) -> ReplayResult:
     units = None
     for i,q in enumerate(ticks):
         tm=utc(q.at)
-        if tm<dec:
+        # Same-time quote has no causal ordering proof relative to a decision.
+        if tm<=dec:
             continue
         if tm>expires:
             break
@@ -195,12 +196,18 @@ def replay(t: Ticket, ticks: Sequence[Quote]) -> ReplayResult:
                            entry_at=entry_at,units=units)
         previous_at=tm
         observable=value(q.bid if buy else q.ask)
+        # A scheduled force-exit command precedes later quote observations.
+        # Do not reclassify a post-deadline price move as TP_FIRST/SL_FIRST.
+        if tm>=deadline:
+            if tm==deadline and ((observable<=stop if buy else observable>=stop) or
+                                 (observable>=target if buy else observable<=target)):
+                return _result(t,'AMBIGUOUS','BRACKET_AND_FORCE_EXIT_SAME_TIMESTAMP',
+                               entry_at=entry_at,units=units)
+            return close(q,'TIME_EXIT')
         if (observable<=stop if buy else observable>=stop):
             return close(q,'SL_FIRST')
         if (observable>=target if buy else observable<=target):
             return close(q,'TP_FIRST')
-        if tm>=deadline:
-            return close(q,'TIME_EXIT')
     return _result(t,'CENSORED','NO_EXIT_QUOTE_AT_SCHEDULED_FORCE_EXIT',
                    entry_at=entry_at,units=units)
 
@@ -220,6 +227,7 @@ def replay_portfolio(candidates: Sequence[Ticket], ticks: Sequence[Quote]):
     active_until=None
     halt_reason=None
     expected_equity=None
+    peak_equity=None
     results=[]
     for t in ordered:
         p=t.proposal
@@ -230,7 +238,7 @@ def replay_portfolio(candidates: Sequence[Ticket], ticks: Sequence[Quote]):
         if halt_reason is not None:
             results.append(_result(t,'REJECT',halt_reason))
             continue
-        if active_until is not None and utc(p.decision_at)<active_until:
+        if active_until is not None and utc(p.decision_at)<=active_until:
             results.append(_result(t,'DEFER','ONE_ACTIVE_BASKET'))
             continue
         if expected_equity is not None and value(p.equity_usd)!=expected_equity:
@@ -244,7 +252,12 @@ def replay_portfolio(candidates: Sequence[Ticket], ticks: Sequence[Quote]):
                 halt_reason='PRIOR_BASKET_OUTCOME_UNRESOLVED'
             else:
                 active_until=r.exit_at
+                if peak_equity is None:
+                    peak_equity=value(p.equity_usd)
                 expected_equity=value(p.equity_usd)+r.net_usd
-                if r.risk_budget_breached:
+                peak_equity=max(peak_equity,expected_equity)
+                if expected_equity<=0 or (peak_equity-expected_equity)/peak_equity>Decimal('.10'):
+                    halt_reason='PORTFOLIO_MAX_DRAWDOWN_BREACH'
+                elif r.risk_budget_breached:
                     halt_reason='PRIOR_RISK_BUDGET_BREACH'
     return tuple(results)
