@@ -51,7 +51,14 @@ namespace cAlgo.Robots
             string label=V74FR5Classify(t.DecisionUtc,t.DeadlineUtc,t.Fr5PriorQuoteUtc,now,
                 t.Direction==TradeDirection.Buy,bid,ask,t.Stop,t.Target,first);
             _fr5Observations++;
-            if (first) { _fr5CausalEntryQuotes++; t.Fr5FirstQuoteObserved=true; }
+            // A malformed, stale or gap-censored first quote is NOT a proven
+            // eligible entry observation; do not inflate causal-entry counters.
+            // An immediate bracket touch is ambiguous, not an acknowledged fill.
+            if (first && label=="OBSERVED_ONLY_NO_BROKER_ACK")
+            {
+                _fr5CausalEntryQuotes++;
+                t.Fr5FirstQuoteObserved=true;
+            }
             if (label!="OBSERVED_ONLY_NO_BROKER_ACK" &&
                 label!="OBSERVED_TP_FIRST" && label!="OBSERVED_SL_FIRST" &&
                 label!="SCHEDULED_EXIT_NO_ORDER_ACK")
@@ -76,7 +83,8 @@ namespace cAlgo.Robots
                 _fr5ExitDiscrepancies++;
                 V74R15ResearchPrint(
                     "[V74-FR5-DISCREPANCY] schema=V74_FR5_SHADOW_V1 legacy={0} reason={1} broker_ack=false",
-                    legacyCause,t.Fr5FirstQuoteObserved?t.Fr5LastWarning:"NO_CAUSAL_ENTRY_QUOTE");
+                    legacyCause,string.IsNullOrEmpty(t.Fr5LastWarning)
+                        ?"NO_CAUSAL_ENTRY_QUOTE":t.Fr5LastWarning);
             }
         }
 

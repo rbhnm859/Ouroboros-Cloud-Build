@@ -24,6 +24,14 @@ class NativeShadowContractTests(unittest.TestCase):
     def test_unknown_data_fails_closed(self):
         self.assertIn('QUOTE_GAP_UNKNOWN',NATIVE)
         self.assertIn('DECISION_QUOTE_GAP_UNKNOWN',NATIVE)
+    def test_causal_entry_counter_excludes_invalid_or_ambiguous_first_quote(self):
+        # A first post-decision quote may be invalid, delayed or bracket-touched.
+        # None can prove an admitted causal entry, even as research-only.
+        self.assertIn('if (first && label=="OBSERVED_ONLY_NO_BROKER_ACK")',NATIVE)
+        self.assertNotIn('if (first) { _fr5CausalEntryQuotes++;',NATIVE)
+    def test_discrepancy_preserves_unknown_quote_reason(self):
+        self.assertIn('string.IsNullOrEmpty(t.Fr5LastWarning)',NATIVE)
+        self.assertIn('?"NO_CAUSAL_ENTRY_QUOTE":t.Fr5LastWarning',NATIVE)
     def test_no_broker_ack_claimed(self):
         self.assertIn('broker_acks=0 live_orders=false formal_eligible=false',NATIVE)
     def test_original_r18_decisions_preserved(self):
