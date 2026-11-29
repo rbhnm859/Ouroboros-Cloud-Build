@@ -54,7 +54,20 @@ jobs:
               'demo_usd_500':sum(demo(x) and usd(x) and lev500(x) for x in a),
               'fxpro_demo_usd':sum(fx(x) and demo(x) and usd(x) for x in a),
               'fxpro_demo_usd_500':sum(fx(x) and demo(x) and usd(x) and lev500(x) for x in a),
-              'fxpro_alias_demo_usd_500':sum(likely_fx(x) and demo(x) and usd(x) and lev500(x) for x in a)
+              'fxpro_alias_demo_usd_500':sum(likely_fx(x) and demo(x) and usd(x) and lev500(x) for x in a),
+              # Original CLI contract requires exact JSON Boolean false. Do not
+              # silently coerce missing, null, string, or a Live=True account.
+              'Live_field_present':sum('Live' in x for x in a),
+              'Live_bool_true':sum(x.get('Live') is True for x in a),
+              'Live_bool_false':sum(x.get('Live') is False for x in a),
+              'Live_missing':sum('Live' not in x for x in a),
+              'Live_null':sum('Live' in x and x['Live'] is None for x in a),
+              'Live_string_false':sum(isinstance(x.get('Live'),str) and x['Live'].strip().lower()=='false' for x in a),
+              'Live_other_type':sum('Live' in x and x['Live'] is not None and
+                  not isinstance(x['Live'],(bool,str)) for x in a),
+              'IsLive_field_present':sum('IsLive' in x for x in a),
+              'IsLive_bool_false':sum(x.get('IsLive') is False for x in a),
+              'fxpro_usd_500_with_Live_true':sum(fx(x) and usd(x) and lev500(x) and x.get('Live') is True for x in a)
           }
           print('[FR5-ACCOUNT-AGGREGATE] '+json.dumps(summary,sort_keys=True))
           expected=os.environ['CTRADER_ACCOUNT'].strip()
