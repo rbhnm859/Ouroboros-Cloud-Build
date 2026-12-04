@@ -1,0 +1,120 @@
+name: HarmonyBot V73 Event-First Family Research A-B
+
+on:
+  push:
+    branches:
+      - research/v73-family-event-first-20261205
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v73-event-first-20261205
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 44
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Frozen V51 core and static regression contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "research/v73-family-event-first-20261205"
+          BASE=f786b90063a43a5a4dac35a86350ecd8e8b5d3cd
+          git cat-file -e "$BASE^{commit}"
+          git diff --exit-code "$BASE" HEAD -- \
+            HarmonyBot-V71/src/HarmonyBotV71.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Context.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Safety.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Resolution.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Domain.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.V77Grid.cs \
+            HarmonyBot-V71/tools/run_window.sh \
+            HarmonyBot-V73/V73_RESEARCH_CUSTODY.json
+          python3 -m unittest discover -s HarmonyBot-V71/tools -p test_v73_event_first.py -v
+          python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          python3 -m py_compile HarmonyBot-V71/tools/analyze_v73_event_first.py
+          bash -n HarmonyBot-V71/tools/run_backtest.sh
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Compile source-matched cTrader algo
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore HarmonyBot-V71/HarmonyBotV71.csproj
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --no-restore --nologo
+          test "$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | wc -l)" -eq 1
+          ALGO=$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | head -1)
+          mkdir -p HarmonyBot-V71/shadow-bt/seal/algo
+          cp "$ALGO" HarmonyBot-V71/shadow-bt/seal/algo/HarmonyBot_V71_Protected_Champion_Core_Incremental_Alpha.algo
+          sha256sum HarmonyBot-V71/shadow-bt/seal/algo/*.algo > HarmonyBot-V71/shadow-bt/algo.sha256
+      - name: DEV 2019 research-only A/B; exact Demo account; single source artifact
+        timeout-minutes: 33
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT"
+          echo "::add-mask::$CTRADER_ACCOUNT"
+          cd HarmonyBot-V71/shadow-bt
+          mkdir -p event-first-evidence
+          # OPEN-mode is not a Tick first-passage or broker-order acceptance test.
+          for VAR in CONTROL CHALLENGER; do
+            if [ "$VAR" = CONTROL ]; then FAIR=false; IMMUT=false; else FAIR=true; IMMUT=true; fi
+            NAME="V73-FAIR-$VAR-Y2019"
+            echo "[V73-FAIR-START] $VAR mode=open equity=10000 no_expansion_orders=true"
+            RUN_NAME="$NAME" START_DATE=02/01/2019 EVAL_DATE=2019-01-09T00:00:00Z \
+              END_DATE=09/01/2020 BALANCE=10000 \
+              EXPSHADOW=false EXPEXEC=false EXPGRID=false EXPADAPRISK=false \
+              V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
+              V72HCOG=false V72HCAP=false V73UNIVERSE=true V73EVENTFIRST="$FAIR" \
+              V74EXTERNAL=false V74EMBEDDED=false BACKTEST_DATA_MODE=open \
+              IMMUTABLE_DATA="$IMMUT" BACKTEST_TIMEOUT_SECONDS=750 \
+              ../tools/run_backtest.sh
+            test -s "seal/reports/$NAME.json"
+            if [ "$VAR" = CONTROL ]; then
+              (cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1) > event-first-evidence/DATA_SHA256
+              test "$(find seal/data -type f | wc -l)" -gt 0
+            else
+              POST=$(cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+              test "$POST" = "$(cat event-first-evidence/DATA_SHA256)" || { echo "[V73-DATA-FAIL] different data snapshot"; exit 46; }
+            fi
+          done
+      - name: Compare V51 economic parity and 12-family conversion
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd HarmonyBot-V71/shadow-bt
+          mkdir -p event-first-evidence
+          test -s seal/reports/V73-FAIR-CONTROL-Y2019.json || { echo '[V73-AB-BLOCKED] missing control'; exit 53; }
+          test -s seal/reports/V73-FAIR-CHALLENGER-Y2019.json || { echo '[V73-AB-BLOCKED] missing challenger'; exit 54; }
+          python3 ../tools/analyze_v73_event_first.py \
+            --control-log seal/logs/V73-FAIR-CONTROL-Y2019.log \
+            --challenger-log seal/logs/V73-FAIR-CHALLENGER-Y2019.log \
+            --control-report seal/reports/V73-FAIR-CONTROL-Y2019.json \
+            --challenger-report seal/reports/V73-FAIR-CHALLENGER-Y2019.json \
+            --data-sha256 event-first-evidence/DATA_SHA256 \
+            --output event-first-evidence/V73_EVENT_FIRST_AB_VERDICT.json
+          printf '%s\n' "$GITHUB_SHA" > event-first-evidence/SOURCE_SHA
+          cp algo.sha256 event-first-evidence/ALGO_SHA256
+          echo "[V73-AB] result manifest sealed"
+      - name: Upload sanitized evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v73-event-first-ab-2019
+          path: HarmonyBot-V71/shadow-bt/event-first-evidence/
+          retention-days: 14

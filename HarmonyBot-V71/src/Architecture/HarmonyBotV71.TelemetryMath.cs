@@ -44,6 +44,7 @@ namespace cAlgo.Robots
             if (EnableCanonicalSetupIdentity && c != null && !string.IsNullOrWhiteSpace(c.SetupKey)) _activeSetupOwners.Remove(c.SetupKey);
             c.LastReason = reason;
             CountPipeline(c.Signal.PatternName).Rejected++;
+            V73RecordCoreTerminal(c.Signal, "REJECTED", reason);
             Event(c, "REJECTED:" + reason);
         }
 
@@ -55,6 +56,7 @@ namespace cAlgo.Robots
             if (EnableCanonicalSetupIdentity && c != null && !string.IsNullOrWhiteSpace(c.SetupKey)) _activeSetupOwners.Remove(c.SetupKey);
             c.LastReason = reason;
             CountPipeline(c.Signal.PatternName).Expired++;
+            V73RecordCoreTerminal(c.Signal, "EXPIRED", reason);
             Event(c, "EXPIRED:" + reason);
         }
 
@@ -66,6 +68,7 @@ namespace cAlgo.Robots
             if (EnableCanonicalSetupIdentity && c != null && !string.IsNullOrWhiteSpace(c.SetupKey)) _activeSetupOwners.Remove(c.SetupKey);
             c.LastReason = reason;
             CountPipeline(c.Signal.PatternName).Invalidated++;
+            V73RecordCoreTerminal(c.Signal, "INVALIDATED", reason);
             Event(c, "INVALIDATED:" + reason);
         }
 
