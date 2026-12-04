@@ -1,0 +1,217 @@
+name: HarmonyBot V74 FR5 Native 12-Family Geometry Runtime Forensics
+
+# Research branch ONLY: real FxPro DEMO cTrader CLI *backtests*, never live.
+# Abort on bad source SHA, missing secrets, account mismatch, tick gaps / no
+# custody or any failed stage. Family census uses OPEN, not broker tick first-passage.
+on:
+  push:
+    branches: ['research/v74-family-dual-horizon-fr1']
+    paths:
+      - '.github/workflows/harmonybot-v74-fr5-family-runtime-audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: v74-fr5-family-forensics-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  four_windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify FR5 research branch and protected native core
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF_NAME}" = "research/v74-family-dual-horizon-fr1"
+          git cat-file -e "f786b90063a43a5a4dac35a86350ecd8e8b5d3cd^{commit}"
+          git diff --exit-code f786b90063a43a5a4dac35a86350ecd8e8b5d3cd HEAD -- \
+            HarmonyBot-V71/src/HarmonyBotV71.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Resolution.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.FamilyNativeResearch.cs
+          python3 - <<'PY'
+          import json,pathlib
+          d=json.loads(pathlib.Path("HarmonyBot-V74/fr1/RESEARCH_LOCK.json").read_text())
+          assert d["status"]=="RESEARCH_ONLY" and d["base_sha"]=="f786b90063a43a5a4dac35a86350ecd8e8b5d3cd"
+          assert d["protected_years"]==[2021,2022,2023] and not d["protected_years_used"]
+          assert not d["live_enabled"] and not d["automatic_merge"]
+          assert d["basket_limit"]==1 and d["min_net_rr"]==2 and d["max_drawdown_fraction"]==0.10
+          assert d["formal_annual_gate"]["N"]==250 and d["formal_annual_gate"]["WR"]==0.70
+          PY
+          grep -q 'm.get.*Live.*is not False' HarmonyBot-V71/tools/run_backtest.sh
+          grep -q 'EnableV74FR5NativeShadowAudit' HarmonyBot-V71/tools/run_backtest.sh
+          grep -q 'DefaultValue = false' HarmonyBot-V71/src/Architecture/HarmonyBotV74.FR5NativeCausalShadow.cs
+          echo "[FR5-SAFETY] research-only source and original trading core unchanged"
+      - name: Preflight exact FxPro Demo USD 1:500 account only
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
+            echo "[FR5-BLOCKED] Missing Demo credentials in GitHub Actions"; exit 51;
+          }
+          umask 077
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          printf '%s' "$CTRADER_PASSWORD" > "$TMP_DIR/password"
+          docker image inspect ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null 2>&1 ||
+            docker pull ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null
+          docker run --rm -v "$TMP_DIR:/work:ro" ghcr.io/spotware/ctrader-console:5.9.11 \
+            accounts --ctid="$CTRADER_CTID" --pwd-file=/work/password > "$TMP_DIR/accounts.json"
+          python3 - "$TMP_DIR/accounts.json" <<'PY'
+          import json,os,sys
+          a=json.load(open(sys.argv[1],encoding="utf-8-sig"))
+          if not isinstance(a,list):
+              raise SystemExit("[FR5-DEMO-STOP] Invalid account inventory")
+          expected=os.environ["CTRADER_ACCOUNT"].strip()
+          matched=[x for x in a if str(x.get("Number",""))==expected or str(x.get("Id",""))==expected]
+          if len(matched)!=1:
+              raise SystemExit("[FR5-DEMO-STOP] Configured account not uniquely found")
+          m=matched[0]
+          try: lev=int(m.get("Leverage",-1))
+          except (TypeError,ValueError): lev=-1
+          if not (str(m.get("Broker","")).lower()=="fxpro" and m.get("Live") is False
+                  and str(m.get("DepositCurrency","")).upper()=="USD" and lev==500):
+              raise SystemExit("[FR5-DEMO-STOP] Broker/Demo/USD/leverage gate blocked")
+          print("[FR5-DEMO-PASS] exact configured account verified; no Live account selected")
+          PY
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Compile current source at GitHub SHA; no expired artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore HarmonyBot-V71/HarmonyBotV71.csproj
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --no-restore
+          mapfile -t ALGOS < <(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | LC_ALL=C sort)
+          test "${#ALGOS[@]}" -eq 1 || { echo '[FR5-BUILD-STOP] expected exactly one .algo'; exit 52; }
+          mkdir -p HarmonyBot-V71/shadow-bt/seal/algo
+          cp "${ALGOS[0]}" HarmonyBot-V71/shadow-bt/seal/algo/HarmonyBot_V71_Protected_Champion_Core_Incremental_Alpha.algo
+          sha256sum HarmonyBot-V71/shadow-bt/seal/algo/*.algo > HarmonyBot-V71/shadow-bt/algo.sha256
+          chmod +x HarmonyBot-V71/tools/run_backtest.sh
+          echo "[FR5-BUILD-PASS] compiled research source at ${GITHUB_SHA}; artifact hash recorded"
+      - name: Audit year-long native family detection in read-only Demo simulation
+        shell: bash
+        timeout-minutes: 28
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          cd HarmonyBot-V71/shadow-bt
+          echo "::add-mask::$CTRADER_ACCOUNT"
+          # Keep source, risk and cBot parameters equal to the previous Y1
+          # rapid OPEN diagnostic. Only additional output is audit telemetry.
+          RUN_NAME="FR5-FAMILY-2019-DEV" START_DATE=02/01/2019 EVAL_DATE=2019-01-09T00:00:00Z \
+            END_DATE=09/01/2020 BALANCE=10000 \
+            EXPSHADOW=false EXPEXEC=false EXPGRID=false EXPADAPRISK=false \
+            V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
+            V72HCOG=false V72HCAP=false V74EXTERNAL=false V74EMBEDDED=false \
+            V73UNIVERSE=true V74R17TICK=true V74R18OUTCOME=true V74FR5SHADOW=true \
+            BACKTEST_DATA_MODE=open IMMUTABLE_DATA=false BACKTEST_TIMEOUT_SECONDS=1000 \
+            ../tools/run_backtest.sh
+          test -s seal/reports/FR5-FAMILY-2019-DEV.json
+          test -s seal/logs/FR5-FAMILY-2019-DEV.log
+          mkdir -p family-evidence
+          sha256sum seal/reports/FR5-FAMILY-2019-DEV.json > family-evidence/report_sha256.txt
+      - name: Independently validate ratio math and report family funnels
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,pathlib,re,hashlib,os,collections,math
+          base=pathlib.Path('HarmonyBot-V71/shadow-bt')
+          log=base/'seal/logs/FR5-FAMILY-2019-DEV.log'
+          rep=base/'seal/reports/FR5-FAMILY-2019-DEV.json'
+          out=base/'family-evidence';out.mkdir(parents=True,exist_ok=True)
+          expected=('Gartley','Bat','AltBat','Butterfly','Crab','DeepCrab',
+                    'DeepGartley','Rat','Cypher','Shark','FiveZero','ABCD')
+          summary={f:{'runtime_family_attempted':'NOT_VERIFIED',
+              'runtime_match_pass':'NOT_VERIFIED',
+              'native_core_detected':'NOT_VERIFIED',
+              'native_core_executed':'NOT_VERIFIED',
+              'witness_samples':0,'witness_ratio_check':'NOT_VERIFIED'} for f in expected}
+          failures=[]
+          if log.is_file():
+              for line in log.read_text(errors='replace').splitlines():
+                  if '[V74-FAMILY-FUNNEL]' in line:
+                      m=re.search(r'family=(\w+)\s+stage=(\w+)\s+n=(\d+)',line)
+                      if m and m[1] in summary:
+                          if m[2]=='ATTEMPTED':summary[m[1]]['runtime_family_attempted']=int(m[3])
+                          if m[2]=='MATCH_PASS':summary[m[1]]['runtime_match_pass']=int(m[3])
+                  if '[V51-PIPELINE]' in line:
+                      m=re.search(r'pattern=(.*?)\s+detected=(\d+).*?\s+executed=(\d+)',line)
+                      if m:
+                          family='ABCD' if m[1]=='AB=CD' else 'FiveZero' if m[1]=='5-0' else m[1].replace(' ','').replace('-','')
+                          if family in summary:
+                              summary[family]['native_core_detected']=int(m[2])
+                              summary[family]['native_core_executed']=int(m[3])
+                  if '[V74-FR5-FAMILY-WITNESS]' not in line:continue
+                  m=dict(re.findall(r'(\w+)=([^\s]+)',line))
+                  fam=m.get('family')
+                  if fam not in summary:failures.append('UNEXPECTED_FAMILY');continue
+                  summary[fam]['witness_samples']+=1
+                  try:
+                      x,a,b,c,d=(float(m[v]) for v in ('x','a','b','c','d'))
+                      xa,ab,bc,cd=abs(a-x),abs(b-a),abs(c-b),abs(d-c)
+                      if min(xa,ab,bc,cd)<=0:raise ValueError('degenerate')
+                      ratios={'xab':ab/xa,'abc':bc/ab,'bcd':cd/bc,'adxa':abs(d-a)/xa,'abcd':cd/ab}
+                      if any(abs(ratios[k]-float(m[k]))>1e-5 for k in ratios):raise ValueError('RATIO_MISMATCH')
+                      if not ((a>x and b<a and c>b and d<c) or (a<x and b>a and c<b and d>c)):
+                          raise ValueError('BAD_PIVOT_DIRECTION')
+                      if int(m['availableIndex'])<int(m['dIndex'])+int(m['pivotScale']):
+                          raise ValueError('UNCONFIRMED_D')
+                      from datetime import datetime
+                      if datetime.fromisoformat(m['availableAt'].replace('Z','+00:00'))>datetime.fromisoformat(m['observedAt'].replace('Z','+00:00')):
+                          raise ValueError('FUTURE_AVAILABLE_AT')
+                  except Exception as e:failures.append(fam+':'+type(e).__name__+':'+str(e)[:40])
+              for fam,v in summary.items():
+                  if v['witness_samples']>0:
+                      v['witness_ratio_check']='PASS' if not any(x.startswith(fam+':') for x in failures) else 'FAIL'
+          report={}
+          if rep.is_file():
+              d=json.loads(rep.read_text(encoding='utf-8-sig'))
+              h=d.get('history',{}).get('items',[])
+              m=d.get('main',{})
+              report={'data_mode':m.get('data',{}).get('type'),
+                      'trades':len(h),'net_profit':m.get('netProfit'),
+                      'ending_equity':m.get('endingEquity'),
+                      'history_sum_net':round(sum(float(x.get('net',0)) for x in h),5),
+                      'family_trace_in_trade_labels':all('family=' in str(x.get('label','')) or 'family=' in str(x.get('comment','')) for x in h) if h else False}
+              if abs(report['history_sum_net']-float(report['net_profit'] or 0))>0.011:
+                  failures.append('ECONOMIC_REPORT_SUM_INVALID')
+          v={'schema':'FR5_NATIVE_12_FAMILY_RUNTIME_FORENSICS_V1','source_sha':os.environ['GITHUB_SHA'],
+             'prior_open_mode_run':47300320247,'data_mode':'open',
+             'no_tick_causal_validation':True,'new_strategy_executed':False,
+             'report':report,'family_counts':summary,
+             'errors':failures,'all_families_runtime_confirmed':all(
+               x['witness_samples']>0 and x['witness_ratio_check']=='PASS' for x in summary.values()),
+             'formal_v74_gate_passed':False}
+          (out/'FR5_FAMILY_RUNTIME_VERDICT.json').write_text(json.dumps(v,ensure_ascii=False,indent=2))
+          print('[FR5-FAMILY-FORENSICS] '+json.dumps(
+              {'witnessed':sum(x['witness_samples']>0 for x in summary.values()),
+              'runtime_matched':sum(isinstance(x['runtime_match_pass'],int) and x['runtime_match_pass']>0 for x in summary.values()),
+              'errors':failures,'report':report},ensure_ascii=False))
+          if failures:raise SystemExit('[FR5-FAMILY-FORENSICS-FAIL] auditable geometry violation')
+          PY
+      - name: Upload family evidence only; exclude credentials and raw CLI logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v74-fr5-12-family-runtime-forensics
+          path: HarmonyBot-V71/shadow-bt/family-evidence/
+          retention-days: 14
