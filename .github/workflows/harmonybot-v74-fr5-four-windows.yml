@@ -2,7 +2,7 @@ name: HarmonyBot V74 FR5 Causal Shadow 1D 7D 6M 1Y Demo Research
 
 # Research branch ONLY: real FxPro DEMO cTrader CLI *backtests*, never live.
 # Abort on bad source SHA, missing secrets, account mismatch, tick gaps / no
-# custody or any failed stage. Existing algo reused (do not rebuild).
+# custody or any failed stage. Build source at this commit; never reuse expired artifacts.
 on:
   push:
     branches: ['research/v74-family-dual-horizon-fr1']
@@ -26,54 +26,82 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify research-only immutable source & prior successful artifact
+      - name: Verify FR5 research branch and protected native core
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          SOURCE_SHA="de67a4ed7eaa3fdcef7490423d1088a102c2c31b"
-          SOURCE_RUN="46312962208"
-          test "$(git rev-parse --is-shallow-repository)" = false
-          git cat-file -e "$SOURCE_SHA^{commit}"
-          git diff --exit-code "$SOURCE_SHA" HEAD -- HarmonyBot-V71 HarmonyBot-V74
-          gh api "repos/${{ github.repository }}/actions/runs/$SOURCE_RUN" > /tmp/fr5-source.json
-          gh api "repos/${{ github.repository }}/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > /tmp/fr5-artifacts.json
+          test "${GITHUB_REF_NAME}" = "research/v74-family-dual-horizon-fr1"
+          git cat-file -e "f786b90063a43a5a4dac35a86350ecd8e8b5d3cd^{commit}"
+          git diff --exit-code f786b90063a43a5a4dac35a86350ecd8e8b5d3cd HEAD -- \
+            HarmonyBot-V71/src/HarmonyBotV71.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.Resolution.cs \
+            HarmonyBot-V71/src/Architecture/HarmonyBotV71.FamilyNativeResearch.cs
           python3 - <<'PY'
-          import json,sys
-          run=json.load(open('/tmp/fr5-source.json'))
-          arts=json.load(open('/tmp/fr5-artifacts.json'))['artifacts']
-          good=[a for a in arts if a['name']=='v74-fr1-readonly-compiled' and not a['expired']]
-          if (run['head_sha'],run['conclusion'],run['status'])!=(
-              'de67a4ed7eaa3fdcef7490423d1088a102c2c31b','success','completed'
-          ) or len(good)!=1 or good[0]['id']!=15330473462 or (
-              good[0]['digest']!='sha256:c25b4a2721682912cbb1baa3aa365267de8dd25d762d6472e230217fd2b4f3d8'
-          ):
-              raise SystemExit('[FR5-STOP] compiled source artifact identity mismatch')
-          print('[FR5-SOURCE] pinned native source and immutable artifact PASS')
+          import json,pathlib
+          d=json.loads(pathlib.Path("HarmonyBot-V74/fr1/RESEARCH_LOCK.json").read_text())
+          assert d["status"]=="RESEARCH_ONLY" and d["base_sha"]=="f786b90063a43a5a4dac35a86350ecd8e8b5d3cd"
+          assert d["protected_years"]==[2021,2022,2023] and not d["protected_years_used"]
+          assert not d["live_enabled"] and not d["automatic_merge"]
+          assert d["basket_limit"]==1 and d["min_net_rr"]==2 and d["max_drawdown_fraction"]==0.10
+          assert d["formal_annual_gate"]["N"]==250 and d["formal_annual_gate"]["WR"]==0.70
           PY
           grep -q 'm.get.*Live.*is not False' HarmonyBot-V71/tools/run_backtest.sh
           grep -q 'EnableV74FR5NativeShadowAudit' HarmonyBot-V71/tools/run_backtest.sh
           grep -q 'DefaultValue = false' HarmonyBot-V71/src/Architecture/HarmonyBotV74.FR5NativeCausalShadow.cs
-          echo "[FR5-SAFETY] FxPro DEMO verifier and shadow-default-off PASS"
-      - name: Download previously compiled cTrader algo (no rebuild)
-        uses: actions/download-artifact@v4
+          echo "[FR5-SAFETY] research-only source and original trading core unchanged"
+      - name: Preflight exact FxPro Demo USD 1:500 account only
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
+            echo "[FR5-BLOCKED] Missing Demo credentials in GitHub Actions"; exit 51;
+          }
+          umask 077
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          printf '%s' "$CTRADER_PASSWORD" > "$TMP_DIR/password"
+          docker image inspect ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null 2>&1 ||
+            docker pull ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null
+          docker run --rm -v "$TMP_DIR:/work:ro" ghcr.io/spotware/ctrader-console:5.9.11 \
+            accounts --ctid="$CTRADER_CTID" --pwd-file=/work/password > "$TMP_DIR/accounts.json"
+          python3 - "$TMP_DIR/accounts.json" <<'PY'
+          import json,os,sys
+          a=json.load(open(sys.argv[1],encoding="utf-8-sig"))
+          if not isinstance(a,list):
+              raise SystemExit("[FR5-DEMO-STOP] Invalid account inventory")
+          expected=os.environ["CTRADER_ACCOUNT"].strip()
+          matched=[x for x in a if str(x.get("Number",""))==expected or str(x.get("Id",""))==expected]
+          if len(matched)!=1:
+              raise SystemExit("[FR5-DEMO-STOP] Configured account not uniquely found")
+          m=matched[0]
+          try: lev=int(m.get("Leverage",-1))
+          except (TypeError,ValueError): lev=-1
+          if not (str(m.get("Broker","")).lower()=="fxpro" and m.get("Live") is False
+                  and str(m.get("DepositCurrency","")).upper()=="USD" and lev==500):
+              raise SystemExit("[FR5-DEMO-STOP] Broker/Demo/USD/leverage gate blocked")
+          print("[FR5-DEMO-PASS] exact configured account verified; no Live account selected")
+          PY
+      - uses: actions/setup-dotnet@v4
         with:
-          name: v74-fr1-readonly-compiled
-          run-id: 46312962208
-          repository: ${{ github.repository }}
-          github-token: ${{ github.token }}
-          path: compiled
-      - name: Prepare exactly one pinned algo
+          dotnet-version: '8.0.x'
+      - name: Compile current source at GitHub SHA; no expired artifacts
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t ALGOS < <(find compiled -type f -name '*.algo')
-          test "${#ALGOS[@]}" -eq 1
+          dotnet restore HarmonyBot-V71/HarmonyBotV71.csproj
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --no-restore
+          mapfile -t ALGOS < <(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | LC_ALL=C sort)
+          test "${#ALGOS[@]}" -eq 1 || { echo '[FR5-BUILD-STOP] expected exactly one .algo'; exit 52; }
           mkdir -p HarmonyBot-V71/shadow-bt/seal/algo
           cp "${ALGOS[0]}" HarmonyBot-V71/shadow-bt/seal/algo/HarmonyBot_V71_Protected_Champion_Core_Incremental_Alpha.algo
           sha256sum HarmonyBot-V71/shadow-bt/seal/algo/*.algo > HarmonyBot-V71/shadow-bt/algo.sha256
           chmod +x HarmonyBot-V71/tools/run_backtest.sh
+          echo "[FR5-BUILD-PASS] compiled research source at ${GITHUB_SHA}; artifact hash recorded"
       - name: Execute four DEV windows sequentially using verified FxPro DEMO
         shell: bash
         timeout-minutes: 155
@@ -87,45 +115,8 @@ jobs:
           test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
             echo '[FR5-BLOCKED] missing authorized cTrader Demo secrets'; exit 51;
           }
-          # One bounded attempt: when the previously configured account ID is
-          # stale, select ONLY a UNIQUE FxPro DEMO USD 1:500 in the same already
-          # authenticated cTrader account inventory. Never select live accounts.
-          # Do not rewrite GitHub Secrets or print account identifiers.
-          mkdir -p seal
-          umask 077
-          printf '%s' "$CTRADER_PASSWORD" > seal/ctrader.pwd
-          docker pull ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null
-          docker run --rm -v "$PWD/seal:/work" ghcr.io/spotware/ctrader-console:5.9.11 \
-            accounts --ctid="$CTRADER_CTID" --pwd-file=/work/ctrader.pwd > seal/accounts.json
-          CTRADER_ACCOUNT="$(python3 - <<'PY'
-          import json,os,sys
-          accounts=json.load(open('seal/accounts.json',encoding='utf-8-sig'))
-          if not isinstance(accounts,list):
-              print('[FR5-ACCOUNT-STOP] invalid inventory',file=sys.stderr)
-              raise SystemExit(81)
-          eligible=[]
-          for a in accounts:
-              try: lev=int(a.get('Leverage',-1))
-              except (ValueError,TypeError): lev=-1
-              if (str(a.get('Broker','')).lower()=='fxpro' and a.get('Live') is False and
-                  str(a.get('DepositCurrency','')).upper()=='USD' and lev==500 and
-                  str(a.get('Number','')).strip()):
-                  eligible.append(a)
-          configured=os.environ['CTRADER_ACCOUNT'].strip()
-          exact=[a for a in eligible if configured in (str(a.get('Number','')),str(a.get('Id','')))]
-          if len(exact)==1:
-              chosen=exact[0]
-              print('[FR5-ACCOUNT-ROUTE] exact configured Demo eligible',file=sys.stderr)
-          elif len(eligible)==1:
-              chosen=eligible[0]
-              print('[FR5-ACCOUNT-ROUTE] unique authorized FxPro Demo eligible; stale account reference bypassed for backtest only',file=sys.stderr)
-          else:
-              print('[FR5-ACCOUNT-STOP] eligible FxPro Demo USD 1:500 count='+str(len(eligible))+' (must equal 1); no account selected',file=sys.stderr)
-              raise SystemExit(82)
-          print(str(chosen['Number']))
-          PY
-          )"
-          export CTRADER_ACCOUNT
+          # Exact configured Demo was verified above; run_backtest.sh independently
+          # repeats Live=false, FxPro, USD and 1:500 validation before every start.
           echo "::add-mask::$CTRADER_ACCOUNT"
           # All intervals use DEV-only 2019 and a 2020 endpoint. Not burned 2021-23.
           # Start is earlier than evaluation time to provide indicator warm-up.
@@ -169,7 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json,pathlib
+          import json,pathlib,os
           root=pathlib.Path('HarmonyBot-V71/shadow-bt/outputs')
           result={}
           for w in ('D1','D7','M6','Y1'):
@@ -187,8 +178,10 @@ jobs:
           root.mkdir(parents=True,exist_ok=True)
           (root/'FR5_4_WINDOW_MANIFEST.json').write_text(json.dumps({
               'schema':'V74_FR5_NATIVE_SHADOW_FOUR_WINDOW_DEV_V1',
-              'source_sha':'de67a4ed7eaa3fdcef7490423d1088a102c2c31b',
-              'compile_run':46312962208,
+              'source_sha':os.environ['GITHUB_SHA'],
+              'compile_run':os.environ['GITHUB_RUN_ID'],
+              'compiled_algo_sha256':(pathlib.Path('HarmonyBot-V71/shadow-bt/algo.sha256').read_text().split()[0]
+                  if pathlib.Path('HarmonyBot-V71/shadow-bt/algo.sha256').is_file() else None),
               'windows':result,
               'comparison':'same old native capital path, FR5 observer only; no alpha improvement inferred',
               'data_is_dev_2019_2020':True,'burned_2021_2023_used':False,
