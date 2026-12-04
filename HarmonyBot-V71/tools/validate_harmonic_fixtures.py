@@ -4,7 +4,11 @@ import json, math, pathlib, re, sys
 if len(sys.argv) != 2:
     raise SystemExit("usage: validate_harmonic_fixtures.py <HarmonyBotV71.cs>")
 
-src = pathlib.Path(sys.argv[1]).read_text(errors="ignore")
+src_path = pathlib.Path(sys.argv[1])
+src = src_path.read_text(errors="ignore")
+# Partial-class source split: attribution writer in main, summary in ProtectedCore.
+# Both must exist; do not bypass a missing rejection telemetry mechanism.
+protected_core = (src_path.parent / "Architecture" / "HarmonyBotV71.ProtectedCore.cs").read_text(errors="ignore")
 
 def section(a, b):
     i = src.find(a); j = src.find(b, i + len(a))
@@ -146,7 +150,7 @@ source_contract = {
     "d_validation_only": "if (d.Price < przLow || d.Price > przHigh) return false;" in src,
     "full_12_family_lattice": "var fullFamilies = _profiles.ToList();" in src,
     "independent_oracle": "V71BuildOraclePivots" in src and "V71OracleContractPass" in src,
-    "reject_attribution": "[V71-EXP-REJECT-SUMMARY]" in src,
+    "reject_attribution": "V71CountExpansionReject(" in src and "[V71-EXP-REJECT-SUMMARY]" in protected_core,
     "completed_bar_core": "LastClosedIndex" in src,
     "trusted_v51_pin": 'V51TrustedParent = "1b670a0f43ba8ecaa637febfdacf605b1b146f01"' in src,
 }

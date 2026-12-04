@@ -1,0 +1,101 @@
+name: HarmonyBot V74 FR5 DEMO Account Metadata Diagnose (Sanitized)
+on:
+  push:
+    branches: ['research/v74-family-dual-horizon-fr1']
+    paths:
+      - '.github/workflows/harmonybot-v74-fr5-account-diagnose.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect_demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Read account flags only; never print identifiers or secrets
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT" || {
+            echo "[FR5-ACCOUNT-DIAG] BLOCKED: missing secret(s)"; exit 51;
+          }
+          F="$RUNNER_TEMP/fr5-ctrader-auth.pwd"
+          trap 'rm -f "$F" "$RUNNER_TEMP/fr5-accounts.json"' EXIT
+          umask 077
+          printf '%s' "$CTRADER_PASSWORD" > "$F"
+          docker pull ghcr.io/spotware/ctrader-console:5.9.11 >/dev/null
+          docker run --rm -v "$RUNNER_TEMP:/tmpauth:ro" ghcr.io/spotware/ctrader-console:5.9.11 \
+            accounts --ctid="$CTRADER_CTID" --pwd-file=/tmpauth/fr5-ctrader-auth.pwd > "$RUNNER_TEMP/fr5-accounts.json"
+          python3 - <<'PY'
+          import json,os
+          a=json.load(open(os.path.join(os.environ['RUNNER_TEMP'],'fr5-accounts.json'),encoding='utf-8-sig'))
+          if not isinstance(a,list):
+              print('[FR5-ACCOUNT-DIAG] BLOCKED: accounts response is not list')
+              raise SystemExit(70)
+          # Aggregate flags only. Never display Number, Id, name or email.
+          def lev500(x):
+              try: return int(x.get('Leverage',-1))==500
+              except (ValueError,TypeError): return False
+          def fx(x): return str(x.get('Broker','')).lower()=='fxpro'
+          def demo(x): return x.get('Live') is False
+          def usd(x): return str(x.get('DepositCurrency','')).upper()=='USD'
+          def likely_fx(x): return 'fxpro' in str(x.get('Broker','')).lower()
+          summary={
+              'visible':len(a),
+              'broker_exact_fxpro':sum(fx(x) for x in a),
+              'broker_contains_fxpro':sum(likely_fx(x) for x in a),
+              'live_flag_false':sum(demo(x) for x in a),
+              'currency_usd':sum(usd(x) for x in a),
+              'leverage_500':sum(lev500(x) for x in a),
+              'demo_usd_500':sum(demo(x) and usd(x) and lev500(x) for x in a),
+              'fxpro_demo_usd':sum(fx(x) and demo(x) and usd(x) for x in a),
+              'fxpro_demo_usd_500':sum(fx(x) and demo(x) and usd(x) and lev500(x) for x in a),
+              'fxpro_alias_demo_usd_500':sum(likely_fx(x) and demo(x) and usd(x) and lev500(x) for x in a),
+              # Original CLI contract requires exact JSON Boolean false. Do not
+              # silently coerce missing, null, string, or a Live=True account.
+              'Live_field_present':sum('Live' in x for x in a),
+              'Live_bool_true':sum(x.get('Live') is True for x in a),
+              'Live_bool_false':sum(x.get('Live') is False for x in a),
+              'Live_missing':sum('Live' not in x for x in a),
+              'Live_null':sum('Live' in x and x['Live'] is None for x in a),
+              'Live_string_false':sum(isinstance(x.get('Live'),str) and x['Live'].strip().lower()=='false' for x in a),
+              'Live_other_type':sum('Live' in x and x['Live'] is not None and
+                  not isinstance(x['Live'],(bool,str)) for x in a),
+              'IsLive_field_present':sum('IsLive' in x for x in a),
+              'IsLive_bool_false':sum(x.get('IsLive') is False for x in a),
+              'fxpro_usd_500_with_Live_true':sum(fx(x) and usd(x) and lev500(x) and x.get('Live') is True for x in a)
+          }
+          print('[FR5-ACCOUNT-AGGREGATE] '+json.dumps(summary,sort_keys=True))
+          expected=os.environ['CTRADER_ACCOUNT'].strip()
+          matched=[x for x in a if str(x.get('Number',''))==expected or str(x.get('Id',''))==expected]
+          print('[FR5-ACCOUNT-DIAG] accounts_visible='+str(len(a))+
+                ' configured_account_found='+str(bool(matched)).lower()+
+                ' matches='+str(len(matched)))
+          if len(matched)!=1:
+              print('[FR5-ACCOUNT-DIAG] BLOCKED: configured Demo account unavailable or ambiguous')
+              raise SystemExit(71)
+          x=matched[0]
+          broker=str(x.get('Broker',''))
+          leverage=x.get('Leverage')
+          safe={
+            'broker_exact_FxPro':broker.lower()=='fxpro',
+            'broker_contains_FxPro':'fxpro' in broker.lower(),
+            'live_key_present':'Live' in x,
+            'live_exactly_false':x.get('Live') is False,
+            'currency_USD':str(x.get('DepositCurrency','')).upper()=='USD',
+            'leverage_500':str(leverage)=='500',
+            'leverage_type':type(leverage).__name__,
+            'broker_type':type(x.get('Broker')).__name__,
+            'currency_type':type(x.get('DepositCurrency')).__name__,
+          }
+          print('[FR5-ACCOUNT-DIAG] SANITIZED '+json.dumps(safe,sort_keys=True))
+          if not (safe['broker_exact_FxPro'] and safe['live_exactly_false'] and
+                  safe['currency_USD'] and safe['leverage_500']):
+              print('[FR5-ACCOUNT-DIAG] BLOCKED: strict FxPro Demo USD 1:500 account gate not satisfied')
+              raise SystemExit(72)
+          print('[FR5-ACCOUNT-DIAG] PASS: strict Demo-only gate verified')
+          PY
