@@ -30,7 +30,7 @@ class EvidenceTests(unittest.TestCase):
                     f"03/01/2018 00:00:00 | [V51-START] profiles=12\n"
                     f"03/01/2018 00:00:00 | [V51-TIMEFRAME-AUDIT] primaryPattern={timeframe} "
                     "execution=M1 macro=H4 intermediate=H1 allCompletedBars=true\n"
-                    "09/01/2019 00:00:00 | [V71-CORE-PRESERVATION] executed=0 fnv64=0001\n"
+                    "31/12/2018 00:00:00 | [V71-CORE-PRESERVATION] executed=0 fnv64=0001\n"
                     "synthetic sensitive payload\n"
                 )
             challenger_log = root / "logs/MTF-2018-challenger.log"
@@ -41,9 +41,9 @@ class EvidenceTests(unittest.TestCase):
                 cases = [
                     (original, 9, data_hash, "native_exit"),
                     (original.replace("M30", "M15"), 0, data_hash, "timeframe_audit"),
-                    (original.replace("09/01/2019", "01/02/2018"), 0, data_hash, "observed_run_span"),
+                    (original.replace("31/12/2018", "01/02/2018"), 0, data_hash, "observed_run_span"),
                     (original + "[V73-MTF-CAUSAL-VIOLATION]\n", 0, data_hash, "closed_bar_audit"),
-                    (original, 0, "b" * 64, "same_data"),
+                    (original, 0, "bad-digest", "data_sha256"),
                 ]
                 for content, rc, digest, check in cases:
                     with self.subTest(check=check):
@@ -79,7 +79,7 @@ esac
             docker.chmod(0o755)
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CTRADER_PASSWORD="fixture",
                        CTRADER_CTID="fixture", CTRADER_ACCOUNT="1", START_DATE="02/01/2018",
-                       END_DATE="09/01/2019", EVAL_DATE="2018-01-09T00:00:00Z",
+                       END_DATE="31/12/2018", EVAL_DATE="2018-01-09T00:00:00Z",
                        REQUIRE_NATIVE_EXIT="true", BACKTEST_TIMEOUT_SECONDS="2")
             for fake_exit, state, expected in (("0", "exited 0 false", 0), ("7", "exited 7 false", 7),
                                                 ("0", "exited 0 true", 22), ("timeout", "running 0 false", 124)):

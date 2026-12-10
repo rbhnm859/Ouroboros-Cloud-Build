@@ -10,6 +10,7 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: v73-h4h1-m30-fixed-ab
   cancel-in-progress: false
@@ -27,12 +28,12 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
           BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
-          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md'
+          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md'
           python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
           python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
           bash -n HarmonyBot-V71/tools/run_backtest.sh
           python3 HarmonyBot-V71/tools/test_v73_mtf_runtime.py
-          python3 HarmonyBot-V71/tools/validate_harmonic_fixtures.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          python3 HarmonyBot-V71/tools/test_v73_mtf_r3.py
           echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; same risk thresholds; no expansion execution; M1 simulation not ticks'
       - uses: actions/setup-dotnet@v4
         with:
@@ -121,36 +122,22 @@ jobs:
           CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
           CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
           CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+          DEV_ISOLATION_APPROVAL: ${{ vars.V73_DEV_ISOLATION_APPROVAL }}
+          DEV_SOURCE_RUN: ${{ vars.V73_DEV_SNAPSHOT_RUN }}
+          DEV_SHA_2018: ${{ vars.V73_DEV_M1_SHA_2018 }}
+          DEV_SHA_2020: ${{ vars.V73_DEV_M1_SHA_2020 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT"
-          echo "::add-mask::$CTRADER_ACCOUNT"
           E="$RUNNER_TEMP/v73-mtf-evidence"
-          A="$RUNNER_TEMP/v73-mtf-algos"
-          cd HarmonyBot-V71
-          for Y in 2018 2020; do
-            mkdir -p "shadow-mtf-$Y/seal/algo"
-            cp "$A/"*.algo "shadow-mtf-$Y/seal/algo/"
-            cd "shadow-mtf-$Y"
-            for ARM in control challenger; do
-              RC=0
-              if [ "$ARM" = control ]; then IMMUT=false; else IMMUT=true; fi
-              RUN_NAME="MTF-$Y-$ARM" START_DATE="02/01/$Y" EVAL_DATE="$Y-01-09T00:00:00Z" \
-                END_DATE="09/01/$((Y+1))" BALANCE=10000 ALGO="seal/algo/$ARM.algo" \
-                EXPSHADOW=false EXPEXEC=false EXPGRID=false EXPADAPRISK=false \
-                V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
-                V72HCOG=false V72HCAP=false V73UNIVERSE=false V73EVENTFIRST=false \
-                V74EXTERNAL=false V74EMBEDDED=false V74R17TICK=false V74R18OUTCOME=false \
-                BACKTEST_DATA_MODE=m1 IMMUTABLE_DATA="$IMMUT" BACKTEST_TIMEOUT_SECONDS=630 REQUIRE_NATIVE_EXIT=true \
-                ../tools/run_backtest.sh || RC=$?
-              D=""
-              if [[ -d seal/data ]] && [[ -n "$(find seal/data -type f -print -quit)" ]]; then
-                if ! D=$(cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); then D=""; fi
-              fi
-              python3 ../tools/audit_v73_mtf_runtime.py "$Y" "$ARM" "$RC" "$D" "$E"
-            done
-            cd ..
-          done
+          SOURCE="$RUNNER_TEMP/v73-mtf-input"
+          if [[ "$DEV_ISOLATION_APPROVAL" == V73_MTF_R3 && "$DEV_SOURCE_RUN" =~ ^[0-9]+$ ]]; then
+            if ! gh run download "$DEV_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name v73-approved-dev-m1 --dir "$SOURCE" > /dev/null 2>&1; then
+              echo '[MTF-PREFLIGHT] approved snapshot download failed'
+            fi
+          fi
+          unset GH_TOKEN
+          python3 HarmonyBot-V71/tools/run_v73_mtf.py "$SOURCE" "$RUNNER_TEMP/v73-mtf-algos" "$E" "$RUNNER_TEMP/v73-mtf-arms"
       - name: Fixed decision rule, no parameter selection
         if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B')) }}
         shell: bash
@@ -158,19 +145,23 @@ jobs:
           python3 - "$RUNNER_TEMP/v73-mtf-evidence" <<'PY'
           import json,pathlib,sys
           p=pathlib.Path(sys.argv[1]);p.mkdir(exist_ok=True)
+          statuses_path=p/"ARM_STATUS.json"
+          statuses=json.loads(statuses_path.read_text()) if statuses_path.exists() else []
           rows=[]
           for y in (2018,2020):
               a=p/f'MTF-{y}-control.json';b=p/f'MTF-{y}-challenger.json'
               if not (a.exists() and b.exists()):continue
               u=json.loads(a.read_text());v=json.loads(b.read_text())
+              if any(x.get('execution_contract')!='V73_MTF_R3' for x in (u,v)):continue
+              if not u.get('data_sha256') or u['data_sha256']!=v.get('data_sha256'):continue
               ar,br=u['report'],v['report']
               n1,n2=u['funnel']['core_basket_executed_total'],v['funnel']['core_basket_executed_total']
               checks={'basket_increase':n2>n1,'positive_net_profit_and_improvement':br['net_profit']>max(0,ar['net_profit']),
                'pf_not_lower':ar['pf_reported'] is not None and br['pf_reported'] is not None and br['pf_reported']>=ar['pf_reported'],
                'dd_within_constitution_and_not_worse':ar['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct']<=min(10,ar['max_equity_drawdown_pct'])}
-              rows.append({'year':y,'checks':checks,'diagnostic_improvement':all(checks.values()),'basket_delta':n2-n1,'net_profit_delta':br['net_profit']-ar['net_profit']})
-          status='BLOCKED' if len(rows)!=2 else ('PASS' if all(x['diagnostic_improvement'] for x in rows) else 'FAIL')
-          verdict={'schema':'V73_MTF_FIXED_DEV_AB_R2','diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
+              rows.append({'year':y,'checks':checks,'control_dd_gate':'PASS' if ar['max_equity_drawdown_pct']<=10 else 'FAIL','diagnostic_improvement':all(checks.values()),'basket_delta':n2-n1,'net_profit_delta':br['net_profit']-ar['net_profit']})
+          status='BLOCKED' if len(rows)!=2 or len(statuses)!=4 or any(x['status']!='PASS' for x in statuses) else ('PASS' if all(x['diagnostic_improvement'] for x in rows) else 'FAIL')
+          verdict={'schema':'V73_MTF_FIXED_DEV_AB_R3','experiment':'Composite Architecture Challenger','arms':statuses,'diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
           (p/'VERDICT.json').write_text(json.dumps(verdict,indent=2));print('[MTF-VERDICT]',json.dumps(verdict))
           if status=='BLOCKED':raise SystemExit(57)
           PY
