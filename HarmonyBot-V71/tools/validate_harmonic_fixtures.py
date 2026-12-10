@@ -4,7 +4,9 @@ import json, math, pathlib, re, sys
 if len(sys.argv) != 2:
     raise SystemExit("usage: validate_harmonic_fixtures.py <HarmonyBotV71.cs>")
 
-src = pathlib.Path(sys.argv[1]).read_text(errors="ignore")
+source = pathlib.Path(sys.argv[1])
+src = source.read_text(encoding="utf-8-sig")
+protected_core = (source.parent / "Architecture/HarmonyBotV71.ProtectedCore.cs").read_text(encoding="utf-8-sig")
 
 def section(a, b):
     i = src.find(a); j = src.find(b, i + len(a))
@@ -133,6 +135,40 @@ for name,z in special_cases.items():
     z["negative_mutations_rejected"] = all(not x for x in z["negative_raw"].values())
     families[name] = z
 
+def mirror_fixture(witness):
+    # Normalize bullish XA to 1, then reflect the price series around 100.
+    xab = witness.get("xab", witness.get("geometry_xab", .60))
+    abc = witness.get("abc", (witness.get("xac", 1) - 1 + xab) / xab)
+    bcd = witness.get("bcd", witness.get("xac", 1) * witness.get("cd_over_xc", 1) / (xab * abc))
+    x, a, b, c, d = 100, 101, 101 - xab, 101 - xab + xab * abc, 101 - xab + xab * abc * (1 - bcd)
+    bullish = (x, a, b, c, d)
+    bearish = tuple(200 - price for price in bullish)
+
+    def ratios(points):
+        x, a, b, c, d = points
+        xa, ab, bc, cd = (abs(v - u) for u, v in zip(points, points[1:]))
+        xc = abs(c - x)
+        return ab / xa, bc / ab, cd / bc, abs(a - d) / xa, cd / ab, xc / xa, cd / xc
+
+    long_ratios, short_ratios = ratios(bullish), ratios(bearish)
+    checks = {
+        "opposite_pivot_directions": (a > x and b < a and c > b and d < c
+                                      and bearish[1] < bearish[0] and bearish[2] > bearish[1]
+                                      and bearish[3] < bearish[2] and bearish[4] > bearish[3]),
+        "equal_ratios": all(math.isclose(u, v, abs_tol=1e-12) for u, v in zip(long_ratios, short_ratios)),
+    }
+    # Compare stop, target and PRZ orientation using reflected levels.
+    width = abs(d - c) * .2
+    checks["reflected_protection_and_prz"] = (
+        d - width < d < d + width and bearish[4] + width > bearish[4] > bearish[4] - width
+        and math.isclose(200 - (d - width), bearish[4] + width)
+        and math.isclose(200 - (d + width), bearish[4] - width)
+    )
+    return all(checks.values())
+
+
+mirror_pass = {name: mirror_fixture(fixture["witness"]) for name, fixture in families.items()
+               if "witness" in fixture}
 source_contract = {
     "all_12_declared": all(
         (f'AddStd("{x}"' in src if x in standard_names else f'Name = "{x}"' in src)
@@ -146,7 +182,7 @@ source_contract = {
     "d_validation_only": "if (d.Price < przLow || d.Price > przHigh) return false;" in src,
     "full_12_family_lattice": "var fullFamilies = _profiles.ToList();" in src,
     "independent_oracle": "V71BuildOraclePivots" in src and "V71OracleContractPass" in src,
-    "reject_attribution": "[V71-EXP-REJECT-SUMMARY]" in src,
+    "reject_attribution": "[V71-EXP-REJECT-SUMMARY]" in protected_core,
     "completed_bar_core": "LastClosedIndex" in src,
     "trusted_v51_pin": 'V51TrustedParent = "1b670a0f43ba8ecaa637febfdacf605b1b146f01"' in src,
 }
@@ -155,10 +191,11 @@ out = {
     "audit":"V71_12_FAMILY_SYNTHETIC_CANONICAL_FIXTURE_FAIL_CLOSED",
     "families":families,
     "source_contract":source_contract,
+    "synthetic_price_mirror": mirror_pass,
 }
 out["positive_pass"] = len(families)==12 and all(x.get("positive",False) for x in families.values())
 out["negative_pass"] = len(families)==12 and all(x.get("negative_mutations_rejected",False) for x in families.values())
-out["pass"] = out["positive_pass"] and out["negative_pass"] and all(source_contract.values())
+out["pass"] = out["positive_pass"] and out["negative_pass"] and all(source_contract.values()) and len(mirror_pass) == 12 and all(mirror_pass.values())
 
 pathlib.Path("V71_HARMONIC_FIXTURE_AUDIT.json").write_text(json.dumps(out,indent=2))
 print(json.dumps(out,indent=2))

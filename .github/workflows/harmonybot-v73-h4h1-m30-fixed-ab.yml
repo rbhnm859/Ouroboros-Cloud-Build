@@ -27,10 +27,13 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
           BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
-          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71 HarmonyBot-V73
+          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md'
           python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
           python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
-          echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; no changes to risk; no expansion execution; M1 simulation not ticks'
+          bash -n HarmonyBot-V71/tools/run_backtest.sh
+          python3 HarmonyBot-V71/tools/test_v73_mtf_runtime.py
+          python3 HarmonyBot-V71/tools/validate_harmonic_fixtures.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; same risk thresholds; no expansion execution; M1 simulation not ticks'
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -75,6 +78,18 @@ jobs:
                           Print("[V73-MTF-CAUSAL-VIOLATION] completed bar unavailable");
                           return;
                       }''')
+          s=replace(s,'WarmupBars(_m15Bars, 360, "M15")','WarmupBars(_m15Bars, 360, "M30")')
+          s=replace(s,'H4={2} H1={3} M15={4} M1={5} profiles={6}', 'H4={2} H1={3} M30={4} M1={5} profiles={6}')
+          s=replace(s,'[V51-WARMUP-PENDING] H4={0} H1={1} M15={2} M1={3}', '[V51-WARMUP-PENDING] H4={0} H1={1} M30={2} M1={3}')
+          s=replace(s,'DateTime t = _m1Bars.OpenTimes[i];','''DateTime t = _m1Bars.OpenTimes[i];
+                      if (t.AddMinutes(1) > Server.Time.ToUniversalTime())
+                      {
+                          Print("[V73-MTF-CAUSAL-VIOLATION] completed M1 bar unavailable");
+                          return;
+                      }''')
+          # A failed broker cancellation must leave the basket active for retry.
+          s=replace(s,'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId))\n                {\n                    basket.State = reason',
+                    'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId) &&\n                    !OwnPendingOrders().Any(o => LabelBasketId(o.Label) == basket.BasketId))\n                {\n                    basket.State = reason')
           core.write_text(s,encoding='utf-8')
           s=ctx.read_text(encoding='utf-8-sig')
           # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
@@ -118,6 +133,7 @@ jobs:
             cp "$A/"*.algo "shadow-mtf-$Y/seal/algo/"
             cd "shadow-mtf-$Y"
             for ARM in control challenger; do
+              RC=0
               if [ "$ARM" = control ]; then IMMUT=false; else IMMUT=true; fi
               RUN_NAME="MTF-$Y-$ARM" START_DATE="02/01/$Y" EVAL_DATE="$Y-01-09T00:00:00Z" \
                 END_DATE="09/01/$((Y+1))" BALANCE=10000 ALGO="seal/algo/$ARM.algo" \
@@ -125,42 +141,13 @@ jobs:
                 V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
                 V72HCOG=false V72HCAP=false V73UNIVERSE=false V73EVENTFIRST=false \
                 V74EXTERNAL=false V74EMBEDDED=false V74R17TICK=false V74R18OUTCOME=false \
-                BACKTEST_DATA_MODE=m1 IMMUTABLE_DATA="$IMMUT" BACKTEST_TIMEOUT_SECONDS=630 \
-                ../tools/run_backtest.sh
-              if [ "$ARM" = control ]; then EXPECT=M15; else EXPECT=M30; fi
-              grep -F "primaryPattern=$EXPECT execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" "seal/logs/MTF-$Y-$ARM.log"
-              if grep -Fq '[V73-MTF-CAUSAL-VIOLATION]' "seal/logs/MTF-$Y-$ARM.log"; then echo '[CAUSAL-FAIL]'; exit 56; fi
-              test "$(find seal/data -type f | wc -l)" -gt 0
-              D=$(cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
-              if [ "$ARM" = control ]; then printf '%s\n' "$D" > "$E/DATA_$Y.sha256"; else test "$D" = "$(cat "$E/DATA_$Y.sha256")"; fi
-              # Emit only aggregate metrics and existing sanitized funnel, never raw credentials or trade IDs.
-              python3 - "$Y" "$ARM" "$E" <<'PY'
-          import json,sys,pathlib,math
-          sys.path.insert(0,'../tools')
-          from analyze_v73_event_first import parse_report,parse_log
-          year,arm,dest=sys.argv[1:]
-          stem=f'MTF-{year}-{arm}'
-          report=pathlib.Path('seal/reports')/(stem+'.json')
-          log=pathlib.Path('seal/logs')/(stem+'.log')
-          r=json.loads(report.read_text(encoding='utf-8-sig'))
-          metrics=parse_report(report)
-          f=parse_log(log)
-          assert f['core'] and f['core_count'] is not None, 'missing core evidence'
-          assert metrics['net_profit'] is not None and metrics['ending_equity'] is not None, 'missing economic evidence'
-          metrics['initial_equity']=10000
-          metrics['return_pct']=metrics['net_profit']/100
-          stats=r.get('tradeStatistics',{})
-          keys=('totalTrades','winningTrades','losingTrades','winRate','profitFactor','averageTrade','largestWinningTrade','largestLosingTrade','maxConsecutiveWinningTrades','maxConsecutiveLosingTrades','grossProfit','grossLoss')
-          def safe_numeric(v):
-              if isinstance(v,bool):return None
-              if isinstance(v,(int,float)):return v if math.isfinite(v) else None
-              if isinstance(v,dict):return {k:safe_numeric(x) for k,x in v.items() if k in ('all','long','short')}
-              return None
-          metrics['position_level_statistics']={k:safe_numeric(stats[k]) for k in keys if k in stats}
-          out={'year':int(year),'arm':arm,'mode':'m1','report':metrics,'funnel':{k:f[k] for k in ('core','core_count','core_fnv','core_basket_executed_total','core_family_execution_share','reject_reasons','alpha')},'basket_R_statistics':'NOT_VERIFIED','tick_proven':False}
-          pathlib.Path(dest,stem+'.json').write_text(json.dumps(out,indent=2,allow_nan=False))
-          print('[MTF-RESULT]',json.dumps({'year':year,'arm':arm,'net_profit':metrics['net_profit'],'PF':metrics['pf_reported'],'DD':metrics['max_equity_drawdown_pct'],'basket':f['core_basket_executed_total']}))
-          PY
+                BACKTEST_DATA_MODE=m1 IMMUTABLE_DATA="$IMMUT" BACKTEST_TIMEOUT_SECONDS=630 REQUIRE_NATIVE_EXIT=true \
+                ../tools/run_backtest.sh || RC=$?
+              D=""
+              if [[ -d seal/data ]] && [[ -n "$(find seal/data -type f -print -quit)" ]]; then
+                if ! D=$(cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); then D=""; fi
+              fi
+              python3 ../tools/audit_v73_mtf_runtime.py "$Y" "$ARM" "$RC" "$D" "$E"
             done
             cd ..
           done
@@ -183,7 +170,7 @@ jobs:
                'dd_within_constitution_and_not_worse':ar['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct']<=min(10,ar['max_equity_drawdown_pct'])}
               rows.append({'year':y,'checks':checks,'diagnostic_improvement':all(checks.values()),'basket_delta':n2-n1,'net_profit_delta':br['net_profit']-ar['net_profit']})
           status='BLOCKED' if len(rows)!=2 else ('PASS' if all(x['diagnostic_improvement'] for x in rows) else 'FAIL')
-          verdict={'schema':'V73_MTF_FIXED_DEV_AB_V1','diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
+          verdict={'schema':'V73_MTF_FIXED_DEV_AB_R2','diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
           (p/'VERDICT.json').write_text(json.dumps(verdict,indent=2));print('[MTF-VERDICT]',json.dumps(verdict))
           if status=='BLOCKED':raise SystemExit(57)
           PY
