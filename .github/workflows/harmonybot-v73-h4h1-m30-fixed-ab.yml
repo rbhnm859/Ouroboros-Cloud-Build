@@ -1,0 +1,189 @@
+name: V73 fixed H4 H1 M30 causal DEV A-B
+on:
+  push:
+    branches: [research/v73-h4h1-m30-fixed-ab-20261211]
+    paths: ['.github/workflows/harmonybot-v73-h4h1-m30-fixed-ab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v73-h4h1-m30-fixed-ab
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 56
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify frozen source and pre-registered experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
+          BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
+          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71 HarmonyBot-V73
+          python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
+          echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; no changes to risk; no expansion execution; M1 simulation not ticks'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Compile isolated A and B algos, never mutate tracked source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/v73-mtf-evidence" "$RUNNER_TEMP/v73-mtf-algos"
+          ROOT="$GITHUB_WORKSPACE/HarmonyBot-V71"
+          E="$RUNNER_TEMP/v73-mtf-evidence"
+          A="$RUNNER_TEMP/v73-mtf-algos"
+          dotnet restore "$ROOT/HarmonyBotV71.csproj"
+          dotnet build "$ROOT/HarmonyBotV71.csproj" -c Release --no-restore --nologo
+          test "$(find "$ROOT/bin/Release" -type f -name '*.algo' | wc -l)" -eq 1
+          cp "$(find "$ROOT/bin/Release" -type f -name '*.algo' | head -1)" "$A/control.algo"
+          # Temporary worktree, not a change to the protected source in the committed branch.
+          git worktree add --detach "$RUNNER_TEMP/v73-mtf-challenger" HEAD
+          cd "$RUNNER_TEMP/v73-mtf-challenger"
+          python3 - <<'PY'
+          from pathlib import Path
+          root=Path('HarmonyBot-V71/src/Architecture')
+          core=root/'HarmonyBotV71.ProtectedCore.cs'
+          ctx=root/'HarmonyBotV71.Context.cs'
+          def replace(s,old,new):
+              assert s.count(old)==1, (old,s.count(old))
+              return s.replace(old,new,1)
+          s=core.read_text(encoding='utf-8-sig')
+          s=replace(s,'MarketData.GetBars(TimeFrame.Minute15, SymbolName)','MarketData.GetBars(TimeFrame.Minute30, SymbolName)')
+          s=replace(s,'primaryPattern=M15 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true','primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true')
+          # Keep internal legacy M15 family-lattice selector strings and bar-count parameters.
+          # Scale real-time candidate TTL to the new bar duration, not M1 confirmation.
+          s=replace(s,'AddMinutes(15.0 * Math.Max(2, Math.Min(CandidateTtlM15Bars, signal.Profile.MaxAgeM15Bars)))','AddMinutes(30.0 * Math.Max(2, Math.Min(CandidateTtlM15Bars, signal.Profile.MaxAgeM15Bars)))')
+          s=replace(s,'";tf=M15;route="','";tf=M30;route="')
+          s=replace(s,'DateTime t = _m15Bars.OpenTimes[i];','''DateTime t = _m15Bars.OpenTimes[i];
+                      int researchH1 = LastClosedIndex(_h1Bars), researchH4 = LastClosedIndex(_h4Bars);
+                      DateTime decisionUtc = Server.Time.ToUniversalTime();
+                      if (researchH1 < 0 || researchH4 < 0 ||
+                          t.AddMinutes(30) > decisionUtc ||
+                          _h1Bars.OpenTimes[researchH1].AddHours(1) > decisionUtc ||
+                          _h4Bars.OpenTimes[researchH4].AddHours(4) > decisionUtc)
+                      {
+                          Print("[V73-MTF-CAUSAL-VIOLATION] completed bar unavailable");
+                          return;
+                      }''')
+          core.write_text(s,encoding='utf-8')
+          s=ctx.read_text(encoding='utf-8-sig')
+          # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
+          s=replace(s,'double atrBase = RollingAtrMean(_m15Bars, 14, m15);','double regimeAtr = Atr(_h1Bars, 14, h1);\n            double atrBase = RollingAtrMean(_h1Bars, 14, h1, 120);')
+          s=replace(s,'r.AtrRatio = atrBase > 0 ? atrNow / atrBase : 1.0;','r.AtrRatio = atrBase > 0 ? regimeAtr / atrBase : 1.0;')
+          s=replace(s,'r.AtrPercentile = AtrPercentile(_m15Bars, 14, m15, 120);','r.AtrPercentile = AtrPercentile(_h1Bars, 14, h1, 120);')
+          s=replace(s,'r.Efficiency = EfficiencyRatio(_m15Bars.ClosePrices, m15, 20);','r.Efficiency = EfficiencyRatio(_h1Bars.ClosePrices, h1, 20);')
+          ctx.write_text(s,encoding='utf-8')
+          PY
+          test "$(git diff --name-only | wc -l)" -eq 2
+          git diff --check
+          git diff -- HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs HarmonyBot-V71/src/Architecture/HarmonyBotV71.Context.cs > "$E/CHALLENGER.patch"
+          test -s "$E/CHALLENGER.patch"
+          dotnet restore HarmonyBot-V71/HarmonyBotV71.csproj
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --no-restore --nologo
+          test "$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | wc -l)" -eq 1
+          cp "$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | head -1)" "$A/challenger.algo"
+          cd "$A"
+          sha256sum control.algo challenger.algo > "$E/ALGO_SHA256"
+          printf '%s\n' "$GITHUB_SHA" > "$E/SOURCE_SHA"
+          test "$(cut -d' ' -f1 "$E/ALGO_SHA256" | sort -u | wc -l)" -eq 2
+      - name: Fixed 2018 and 2020 DEV paired backtests
+        timeout-minutes: 46
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$CTRADER_PASSWORD" && test -n "$CTRADER_CTID" && test -n "$CTRADER_ACCOUNT"
+          echo "::add-mask::$CTRADER_ACCOUNT"
+          E="$RUNNER_TEMP/v73-mtf-evidence"
+          A="$RUNNER_TEMP/v73-mtf-algos"
+          cd HarmonyBot-V71
+          for Y in 2018 2020; do
+            mkdir -p "shadow-mtf-$Y/seal/algo"
+            cp "$A/"*.algo "shadow-mtf-$Y/seal/algo/"
+            cd "shadow-mtf-$Y"
+            for ARM in control challenger; do
+              if [ "$ARM" = control ]; then IMMUT=false; else IMMUT=true; fi
+              RUN_NAME="MTF-$Y-$ARM" START_DATE="02/01/$Y" EVAL_DATE="$Y-01-09T00:00:00Z" \
+                END_DATE="09/01/$((Y+1))" BALANCE=10000 ALGO="seal/algo/$ARM.algo" \
+                EXPSHADOW=false EXPEXEC=false EXPGRID=false EXPADAPRISK=false \
+                V72BIFURCATION=false V72FAMILYNATIVE=false V72FAILUREAUCTION=false \
+                V72HCOG=false V72HCAP=false V73UNIVERSE=false V73EVENTFIRST=false \
+                V74EXTERNAL=false V74EMBEDDED=false V74R17TICK=false V74R18OUTCOME=false \
+                BACKTEST_DATA_MODE=m1 IMMUTABLE_DATA="$IMMUT" BACKTEST_TIMEOUT_SECONDS=630 \
+                ../tools/run_backtest.sh
+              if [ "$ARM" = control ]; then EXPECT=M15; else EXPECT=M30; fi
+              grep -F "primaryPattern=$EXPECT execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" "seal/logs/MTF-$Y-$ARM.log"
+              if grep -Fq '[V73-MTF-CAUSAL-VIOLATION]' "seal/logs/MTF-$Y-$ARM.log"; then echo '[CAUSAL-FAIL]'; exit 56; fi
+              test "$(find seal/data -type f | wc -l)" -gt 0
+              D=$(cd seal/data && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+              if [ "$ARM" = control ]; then printf '%s\n' "$D" > "$E/DATA_$Y.sha256"; else test "$D" = "$(cat "$E/DATA_$Y.sha256")"; fi
+              # Emit only aggregate metrics and existing sanitized funnel, never raw credentials or trade IDs.
+              python3 - "$Y" "$ARM" "$E" <<'PY'
+          import json,sys,pathlib,math
+          sys.path.insert(0,'../tools')
+          from analyze_v73_event_first import parse_report,parse_log
+          year,arm,dest=sys.argv[1:]
+          stem=f'MTF-{year}-{arm}'
+          report=pathlib.Path('seal/reports')/(stem+'.json')
+          log=pathlib.Path('seal/logs')/(stem+'.log')
+          r=json.loads(report.read_text(encoding='utf-8-sig'))
+          metrics=parse_report(report)
+          f=parse_log(log)
+          assert f['core'] and f['core_count'] is not None, 'missing core evidence'
+          assert metrics['net_profit'] is not None and metrics['ending_equity'] is not None, 'missing economic evidence'
+          metrics['initial_equity']=10000
+          metrics['return_pct']=metrics['net_profit']/100
+          stats=r.get('tradeStatistics',{})
+          keys=('totalTrades','winningTrades','losingTrades','winRate','profitFactor','averageTrade','largestWinningTrade','largestLosingTrade','maxConsecutiveWinningTrades','maxConsecutiveLosingTrades','grossProfit','grossLoss')
+          def safe_numeric(v):
+              if isinstance(v,bool):return None
+              if isinstance(v,(int,float)):return v if math.isfinite(v) else None
+              if isinstance(v,dict):return {k:safe_numeric(x) for k,x in v.items() if k in ('all','long','short')}
+              return None
+          metrics['position_level_statistics']={k:safe_numeric(stats[k]) for k in keys if k in stats}
+          out={'year':int(year),'arm':arm,'mode':'m1','report':metrics,'funnel':{k:f[k] for k in ('core','core_count','core_fnv','core_basket_executed_total','core_family_execution_share','reject_reasons','alpha')},'basket_R_statistics':'NOT_VERIFIED','tick_proven':False}
+          pathlib.Path(dest,stem+'.json').write_text(json.dumps(out,indent=2,allow_nan=False))
+          print('[MTF-RESULT]',json.dumps({'year':year,'arm':arm,'net_profit':metrics['net_profit'],'PF':metrics['pf_reported'],'DD':metrics['max_equity_drawdown_pct'],'basket':f['core_basket_executed_total']}))
+          PY
+            done
+            cd ..
+          done
+      - name: Fixed decision rule, no parameter selection
+        if: always()
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/v73-mtf-evidence" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]);p.mkdir(exist_ok=True)
+          rows=[]
+          for y in (2018,2020):
+              a=p/f'MTF-{y}-control.json';b=p/f'MTF-{y}-challenger.json'
+              if not (a.exists() and b.exists()):continue
+              u=json.loads(a.read_text());v=json.loads(b.read_text())
+              ar,br=u['report'],v['report']
+              n1,n2=u['funnel']['core_basket_executed_total'],v['funnel']['core_basket_executed_total']
+              checks={'basket_increase':n2>n1,'positive_net_profit_and_improvement':br['net_profit']>max(0,ar['net_profit']),
+               'pf_not_lower':ar['pf_reported'] is not None and br['pf_reported'] is not None and br['pf_reported']>=ar['pf_reported'],
+               'dd_within_constitution_and_not_worse':ar['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct']<=min(10,ar['max_equity_drawdown_pct'])}
+              rows.append({'year':y,'checks':checks,'diagnostic_improvement':all(checks.values()),'basket_delta':n2-n1,'net_profit_delta':br['net_profit']-ar['net_profit']})
+          status='BLOCKED' if len(rows)!=2 else ('PASS' if all(x['diagnostic_improvement'] for x in rows) else 'FAIL')
+          verdict={'schema':'V73_MTF_FIXED_DEV_AB_V1','diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
+          (p/'VERDICT.json').write_text(json.dumps(verdict,indent=2));print('[MTF-VERDICT]',json.dumps(verdict))
+          if status=='BLOCKED':raise SystemExit(57)
+          PY
+      - name: Upload aggregate research evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v73-h4h1-m30-fixed-dev-ab
+          path: ${{ runner.temp }}/v73-mtf-evidence/
+          retention-days: 14
