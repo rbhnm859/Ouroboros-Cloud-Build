@@ -4,6 +4,11 @@ on:
     branches: [research/v73-h4h1-m30-fixed-ab-20261211]
     paths: ['.github/workflows/harmonybot-v73-h4h1-m30-fixed-ab.yml']
   workflow_dispatch:
+    inputs:
+      run_dev_backtest:
+        description: Run the fixed 2018 and 2020 DEV A/B backtests
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -74,8 +79,9 @@ jobs:
           core.write_text(s,encoding='utf-8')
           s=ctx.read_text(encoding='utf-8-sig')
           # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
-          s=replace(s,'double atrBase = RollingAtrMean(_m15Bars, 14, m15);','double regimeAtr = Atr(_h1Bars, 14, h1);\n            double atrBase = RollingAtrMean(_h1Bars, 14, h1, 120);')
-          s=replace(s,'r.AtrRatio = atrBase > 0 ? atrNow / atrBase : 1.0;','r.AtrRatio = atrBase > 0 ? regimeAtr / atrBase : 1.0;')
+          s=replace(s,'            double h1Atr = Atr(_h1Bars, 14, h1);\n','')
+          s=replace(s,'double atrBase = RollingAtrMean(_m15Bars, 14, m15, 120);','double h1Atr = Atr(_h1Bars, 14, h1);\n            double atrBase = RollingAtrMean(_h1Bars, 14, h1, 120);')
+          s=replace(s,'r.AtrRatio = atrBase > 0 ? atrNow / atrBase : 1.0;','r.AtrRatio = atrBase > 0 ? h1Atr / atrBase : 1.0;')
           s=replace(s,'r.AtrPercentile = AtrPercentile(_m15Bars, 14, m15, 120);','r.AtrPercentile = AtrPercentile(_h1Bars, 14, h1, 120);')
           s=replace(s,'r.Efficiency = EfficiencyRatio(_m15Bars.ClosePrices, m15, 20);','r.Efficiency = EfficiencyRatio(_h1Bars.ClosePrices, h1, 20);')
           ctx.write_text(s,encoding='utf-8')
@@ -93,6 +99,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$E/SOURCE_SHA"
           test "$(cut -d' ' -f1 "$E/ALGO_SHA256" | sort -u | wc -l)" -eq 2
       - name: Fixed 2018 and 2020 DEV paired backtests
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest }}
         timeout-minutes: 46
         shell: bash
         env:
@@ -158,7 +165,7 @@ jobs:
             cd ..
           done
       - name: Fixed decision rule, no parameter selection
-        if: always()
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest }}
         shell: bash
         run: |
           python3 - "$RUNNER_TEMP/v73-mtf-evidence" <<'PY'
