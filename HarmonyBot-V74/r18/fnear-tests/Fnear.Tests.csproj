@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../HarmonyBot-V71/src/Architecture/HarmonyBotV71.FnearEconomics.cs" Link="FnearEconomics.cs" />
+  </ItemGroup>
+</Project>

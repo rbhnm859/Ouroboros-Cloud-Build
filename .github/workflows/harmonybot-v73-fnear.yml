@@ -1,0 +1,66 @@
+name: V73 FNEAR engineering
+on:
+  push:
+    branches: [research/v73-fnear-action-reconstruction]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.ref_name == 'research/v73-fnear-action-reconstruction'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Engineering checks
+        run: |
+          set -euo pipefail
+          base=abe0e86ba9604941f4aee215aa23abd0edf6b190
+          git diff --check "$base" HEAD
+          git diff --exit-code "$base" HEAD -- HarmonyBot-V71/src/HarmonyBotV71.cs HarmonyBot-V73/V73_RESEARCH_CUSTODY.json
+          python -m pip install scipy==1.16.3
+          python HarmonyBot-V71/tools/test_v74_fnear_bound.py
+          python HarmonyBot-V71/tools/test_v73_event_first.py
+          # Compile the unchanged production session predicate in the pure test harness.
+          {
+            printf '%s\n' 'using System;' 'partial class SessionFixture {' \
+              'private readonly TimeZoneInfo _londonTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");' \
+              'private readonly TimeZoneInfo _newYorkTz = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");' \
+              'public bool Open(DateTime utc) => IsInstitutionalSession(utc);'
+            sed -n '/private bool IsInstitutionalSession/,/private TimeZoneInfo ResolveTimeZone/{ /private TimeZoneInfo ResolveTimeZone/!p; }' \
+              HarmonyBot-V71/src/Architecture/HarmonyBotV71.Safety.cs
+            printf '%s\n' '}'
+          } > HarmonyBot-V74/r18/fnear-tests/SessionFixture.cs
+          dotnet run --project HarmonyBot-V74/r18/fnear-tests -c Release
+      - name: Build pinned control and FNEAR
+        run: |
+          set -euo pipefail
+          base=abe0e86ba9604941f4aee215aa23abd0edf6b190
+          dest="$RUNNER_TEMP/fnear-release"
+          control="$RUNNER_TEMP/fnear-control"
+          mkdir -p "$dest"
+          git worktree add --detach "$control" "$base"
+          dotnet build "$control/HarmonyBot-V71/HarmonyBotV71.csproj" -c Release --nologo
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --nologo
+          mapfile -t a < <(find "$control/HarmonyBot-V71/bin/Release" -name '*.algo' -type f)
+          mapfile -t b < <(find HarmonyBot-V71/bin/Release -name '*.algo' -type f)
+          test "${#a[@]}" -eq 1
+          test "${#b[@]}" -eq 1
+          cp "${a[0]}" "$dest/Control.algo"
+          cp "${b[0]}" "$dest/FNEAR.algo"
+          printf 'control=%s\nfnear=%s\n' "$base" "$GITHUB_SHA" > "$dest/SOURCE_SHA"
+          cd "$dest"
+          sha256sum Control.algo FNEAR.algo SOURCE_SHA | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v73-fnear-release-${{ github.sha }}
+          path: ${{ runner.temp }}/fnear-release
+          if-no-files-found: error

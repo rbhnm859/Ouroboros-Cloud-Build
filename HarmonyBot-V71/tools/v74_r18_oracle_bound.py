@@ -361,7 +361,47 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('root')
     ap.add_argument('out')
+    ap.add_argument('--fnear-log', action='store_true', help='read root as a sealed FNEAR native log')
+    ap.add_argument('--expected-year', type=int, action='append')
+    ap.add_argument('--fnear-scope', choices=('m1-short', 'tick-short', 'tick-dev'))
+    ap.add_argument('--native-exit', type=int)
+    ap.add_argument('--native-report', type=pathlib.Path)
+    ap.add_argument('--control-pip-size', type=float)
     args=ap.parse_args()
+    if args.fnear_log:
+        from v74_fnear_bound import evaluate_log, utc
+        out=pathlib.Path(args.out)
+        out.mkdir(parents=True,exist_ok=True)
+        try:
+            if args.native_exit != 0 or args.native_report is None or args.fnear_scope is None:
+                raise ValueError("native success, report and explicit replay scope required")
+            report=json.loads(args.native_report.read_text(encoding="utf-8-sig"))
+            trades=report["tradeStatistics"]["totalTrades"]["all"]
+            equity=report["main"]
+            ending=equity.get("endEquity",equity.get("endingEquity"))
+            if type(trades) is not int or trades != 0 or type(ending) not in (int,float) or not math.isfinite(ending):
+                raise ValueError("native report lacks valid no-capital evidence")
+            window=None
+            if args.fnear_scope != "tick-dev":
+                if args.expected_year != [2020]:
+                    raise ValueError("fixed short window requires expected year 2020")
+                window=(utc("2020-07-13T00:00:00Z"), utc("2020-07-14T23:59:59.999999Z"))
+            result=evaluate_log(args.root,expected_years=args.expected_year or [],window=window)
+            result["native_scope"]=args.fnear_scope
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result={"evidence_status":"FAIL","reason":str(exc),"promotion_gate":False}
+        (out/'FNEAR_NECESSARY_BOUND.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+        if result["evidence_status"] == "FAIL":
+            raise SystemExit(1)
+        return
+    if args.control_pip_size is not None:
+        from v74_fnear_bound import control_common_rows
+        out=pathlib.Path(args.out)
+        out.mkdir(parents=True,exist_ok=True)
+        with open(args.root, encoding="utf-8") as stream:
+            rows=list(control_common_rows(stream,args.control_pip_size))
+        (out/'CONTROL_COMMON_R.json').write_text(json.dumps(rows,indent=2,allow_nan=False)+'\n')
+        return
     start=time.monotonic()
     out=pathlib.Path(args.out);out.mkdir(parents=True,exist_ok=True)
     records,counts,outcome_stats=prepare(args.root)
