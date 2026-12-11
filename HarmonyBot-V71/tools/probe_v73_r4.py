@@ -17,16 +17,26 @@ DATES = (("2018-07-16", "2018-07-17"), ("2020-07-13", "2020-07-14"))
 
 
 def native(args, timeout=120):
-    try:
-        run = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
-        return run.returncode, run.stdout, run.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", ""
+    with tempfile.TemporaryDirectory(prefix="hb-r4-container-") as directory:
+        cidfile = Path(directory) / "id"
+        command = [*args[:2], "--cidfile", str(cidfile), *args[2:]]
+        try:
+            run = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+            return run.returncode, run.stdout, run.stderr
+        except subprocess.TimeoutExpired as exc:
+            if cidfile.exists():
+                container = cidfile.read_text().strip()
+                if re.fullmatch(r"[0-9a-f]{64}", container):
+                    subprocess.run(["docker", "rm", "-f", container], capture_output=True,
+                                   check=False, timeout=15)
+            return 124, (exc.stdout or b"").decode(errors="replace"), (exc.stderr or b"").decode(errors="replace")
 
 
 def category(output):
     output = "\n".join(line for line in output.splitlines() if not line.startswith(("dotnet ", "Usage:")))
     for label, pattern in (
+        ("transport", r"failed to connect|connection refused|connection timeout"),
+        ("invalid_dates", r"invalid (?:date|from|to)|(?:from|to) date format"),
         ("authentication", r"(?:wrong|invalid|missing) (?:--)?(?:password|ctid)|authentication|unauthori[sz]ed"),
         ("syntax", r"unknown (command|argument)|invalid (arguments|date)|usage:"),
         ("csv", r"csv|data.file"),
@@ -39,6 +49,31 @@ def category(output):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def candle_summary(stdout, start_day, end_day):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"(?m)^\s*\[\s*(?=\{)", stdout):
+        try:
+            rows, _ = decoder.raw_decode(stdout[match.start():].lstrip())
+        except ValueError:
+            continue
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            continue
+        keys = sorted(key for key in rows[0] if key.lower() in {
+            "time", "opentime", "timestamp", "utc", "date", "open", "high", "low", "close", "volume", "tickvolume"})
+        stamps = []
+        for row in rows:
+            values = [row[key] for key in keys if key.lower() in ("time", "opentime", "timestamp", "utc", "date")
+                      and isinstance(row.get(key), str)]
+            if len(values) == 1 and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", values[0]):
+                stamps.append(values[0])
+        in_scope = len(stamps) == len(rows) and all(start_day <= stamp[:10] < end_day for stamp in stamps)
+        payload = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+        return {"rows": len(rows), "keys": keys, "utc_first": min(stamps) if in_scope else None,
+                "utc_last": max(stamps) if in_scope else None, "all_times_in_scope": in_scope,
+                "canonical_payload_sha256": hashlib.sha256(payload).hexdigest()}
+    return None
 
 
 def probe(algo, work, evidence):
@@ -75,6 +110,7 @@ def probe(algo, work, evidence):
             result["failure_category"] = category(stderr)
             return 1
         auth.append(f"--account={matches[0]['Number']}")
+        print("[R4] FxPro Demo account contract verified", flush=True)
         for start_day, end_day in DATES:
             rc, stdout, stderr = native([*docker, IMAGE, "candles", *auth, "-q", "--symbol=XAUUSD",
                                          "--period=m1", f"--from={start_day}", f"--to={end_day}"])
@@ -90,12 +126,16 @@ def probe(algo, work, evidence):
                 "from_utc": f"{start_day}T00:00:00Z", "to_utc": f"{end_day}T00:00:00Z", "exit": rc,
                 "format": kind, "json_list_rows": count, "stdout_lines": len(lines),
                 "failure_category": category(stdout + stderr) if rc else None,
+                "candle_receipt": candle_summary(stdout, start_day, end_day) if rc == 0 else None,
             })
+            print(json.dumps(result["historical_requests"][-1]), flush=True)
 
         source = work / "input"
         output = work / "output"
         source.mkdir()
         output.mkdir()
+        cache = output / "cache"
+        cache.mkdir()
         shutil.copyfile(algo, source / "challenger.algo")
         fixture = source / "synthetic.csv"
         start = datetime(2020, 7, 13, 11)
@@ -111,11 +151,19 @@ def probe(algo, work, evidence):
                                      IMAGE, "backtest", "/input/challenger.algo", *auth,
                                      "--symbol=XAUUSD", "--period=m1", "--start=13/07/2020 12:00",
                                      "--end=13/07/2020 12:05", "--data-mode=m1-csv",
-                                     "--data-file=/input/synthetic.csv", "--report-json=/output/report.json",
+                                     "--data-file=/input/synthetic.csv", "--data-dir=/output/cache",
+                                     "--report-json=/output/report.json",
                                      "--balance=10000", "--commission=35", "--spread=1",
                                      "--SymbolName=XAUUSD", "--TradingEnabled=false", "--exit-on-stop"],
                                     timeout=180)
         result["native_exit"] = rc
+        result["runtime_stage_markers"] = {
+            "login": bool(re.search(r"(?i)connecting as|login", stdout + stderr)),
+            "downloading": bool(re.search(r"(?i)downloading|loading history|market data", stdout + stderr)),
+            "backtest_start": bool(re.search(r"(?i)backtest(?:ing)? (?:start|run)|start(?:ing)? backtest", stdout + stderr)),
+        }
+        result["cache_files"] = sum(path.is_file() for path in cache.rglob("*"))
+
         result["report_present"] = (output / "report.json").is_file()
         result["m30_start_marker"] = "primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" in stdout
         result["native_failure_category"] = category(stdout + stderr) if rc else None
