@@ -1,0 +1,260 @@
+name: V73 fixed H4 H1 M30 causal DEV A-B
+on:
+  push:
+    branches: [research/v73-h4h1-m30-fixed-ab-20261211]
+  workflow_dispatch:
+    inputs:
+      run_dev_backtest:
+        description: Run the fixed 2018 and 2020 DEV A/B backtests
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: v73-h4h1-m30-fixed-ab
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 56
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify frozen source and pre-registered experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
+          BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
+          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md' ':(exclude)HarmonyBot-V73/docs/V73_R6_REPLAY_CONTRACT.md'
+          if [[ "${{ github.event_name }}" != push || "$(git log -1 --format=%s)" != "Run V73 R5 native route diagnostic" && "$(git log -1 --format=%s)" != "Run V73 R6 observation diagnostic" ]]; then
+            python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
+            python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
+            bash -n HarmonyBot-V71/tools/run_backtest.sh
+            python3 HarmonyBot-V71/tools/test_v73_mtf_runtime.py
+            python3 HarmonyBot-V71/tools/test_v73_mtf_r3.py
+          fi
+          echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; same risk thresholds; no expansion execution; M1 simulation not ticks'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Compile isolated A and B algos, never mutate tracked source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/v73-mtf-evidence" "$RUNNER_TEMP/v73-mtf-algos"
+          ROOT="$GITHUB_WORKSPACE/HarmonyBot-V71"
+          E="$RUNNER_TEMP/v73-mtf-evidence"
+          A="$RUNNER_TEMP/v73-mtf-algos"
+          CONTROL="$RUNNER_TEMP/v73-control"
+          mkdir -p "$CONTROL"
+          cp "$ROOT/HarmonyBotV71.csproj" "$CONTROL/"
+          cp -r "$ROOT/src" "$CONTROL/src"
+          python3 "$ROOT/tools/install_v73_r6_observer.py" "$CONTROL"
+          dotnet build "$CONTROL/HarmonyBotV71.csproj" -c Release --nologo
+          test "$(find "$CONTROL/bin/Release" -type f -name '*.algo' | wc -l)" -eq 1
+          cp "$(find "$CONTROL/bin/Release" -type f -name '*.algo' | head -1)" "$A/control.algo"
+          # Temporary worktree, not a change to the protected source in the committed branch.
+          git worktree add --detach "$RUNNER_TEMP/v73-mtf-challenger" HEAD
+          cd "$RUNNER_TEMP/v73-mtf-challenger"
+          if [[ "$(git log -1 --format=%s)" == 'Run V73 R4 bounded runtime probe' ]]; then
+            export V73_R4_DIAGNOSTICS=1
+          fi
+          if [[ "$(git log -1 --format=%s)" == 'Run V73 R5 native route diagnostic' || "$(git log -1 --format=%s)" == 'Run V73 R6 observation diagnostic' ]]; then
+            export V73_R5_DIAGNOSTICS=1
+          fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path('HarmonyBot-V71/src/Architecture')
+          core=root/'HarmonyBotV71.ProtectedCore.cs'
+          ctx=root/'HarmonyBotV71.Context.cs'
+          def replace(s,old,new):
+              assert s.count(old)==1, (old,s.count(old))
+              return s.replace(old,new,1)
+          s=core.read_text(encoding='utf-8-sig')
+          s=replace(s,'MarketData.GetBars(TimeFrame.Minute15, SymbolName)','MarketData.GetBars(TimeFrame.Minute30, SymbolName)')
+          s=replace(s,'primaryPattern=M15 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true','primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true')
+          # Keep internal legacy M15 family-lattice selector strings and bar-count parameters.
+          # Scale real-time candidate TTL to the new bar duration, not M1 confirmation.
+          s=replace(s,'AddMinutes(15.0 * Math.Max(2, Math.Min(CandidateTtlM15Bars, signal.Profile.MaxAgeM15Bars)))','AddMinutes(30.0 * Math.Max(2, Math.Min(CandidateTtlM15Bars, signal.Profile.MaxAgeM15Bars)))')
+          s=replace(s,'";tf=M15;route="','";tf=M30;route="')
+          s=replace(s,'DateTime t = _m15Bars.OpenTimes[i];','''DateTime t = _m15Bars.OpenTimes[i];
+                      int researchH1 = LastClosedIndex(_h1Bars), researchH4 = LastClosedIndex(_h4Bars);
+                      DateTime decisionUtc = Server.Time.ToUniversalTime();
+                      if (researchH1 < 0 || researchH4 < 0 ||
+                          t.AddMinutes(30) > decisionUtc ||
+                          _h1Bars.OpenTimes[researchH1].AddHours(1) > decisionUtc ||
+                          _h4Bars.OpenTimes[researchH4].AddHours(4) > decisionUtc)
+                      {
+                          Print("[V73-MTF-CAUSAL-VIOLATION] completed bar unavailable");
+                          return;
+                      }''')
+          s=replace(s,'WarmupBars(_m15Bars, 360, "M15")','WarmupBars(_m15Bars, 360, "M30")')
+          s=replace(s,'H4={2} H1={3} M15={4} M1={5} profiles={6}', 'H4={2} H1={3} M30={4} M1={5} profiles={6}')
+          s=replace(s,'[V51-WARMUP-PENDING] H4={0} H1={1} M15={2} M1={3}', '[V51-WARMUP-PENDING] H4={0} H1={1} M30={2} M1={3}')
+          s=replace(s,'DateTime t = _m1Bars.OpenTimes[i];','''DateTime t = _m1Bars.OpenTimes[i];
+                      if (t.AddMinutes(1) > Server.Time.ToUniversalTime())
+                      {
+                          Print("[V73-MTF-CAUSAL-VIOLATION] completed M1 bar unavailable");
+                          return;
+                      }''')
+          # A failed broker cancellation must leave the basket active for retry.
+          s=replace(s,'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId))\n                {\n                    basket.State = reason',
+                    'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId) &&\n                    !OwnPendingOrders().Any(o => LabelBasketId(o.Label) == basket.BasketId))\n                {\n                    basket.State = reason')
+          if os.environ.get('V73_R4_DIAGNOSTICS') == '1':
+              s=replace(s,'        protected override void OnStop()','''        private DateTime _r4LastTick;
+                  private int _r4TickCount;
+                  private int _r4CsvBars;
+                  private int _r4OtherBars;
+                  protected override void OnStop()''')
+              s=replace(s,'            V72HcogFinalizeAndPrint();','''            Print("[V73-R4-END] lastTick={0:yyyy-MM-ddTHH:mm:ss} ticks={1} csvBars={2} otherBars={3}",
+                          _r4LastTick, _r4TickCount, _r4CsvBars, _r4OtherBars);
+                      V72HcogFinalizeAndPrint();''')
+              s=replace(s,'        protected override void OnTick()\n        {','''        protected override void OnTick()
+                  {
+                      _r4LastTick = Server.Time;
+                      _r4TickCount++;''')
+              s=replace(s,'        protected override void OnBar()\n        {','''        protected override void OnBar()
+                  {
+                      if (_m1Bars != null && _m1Bars.Count >= 2)
+                      {
+                          if (Math.Abs(_m1Bars.OpenPrices.Last(1) - 1901.00) < 0.000001 &&
+                              Math.Abs(_m1Bars.ClosePrices.Last(1) - 1901.02) < 0.000001)
+                              _r4CsvBars++;
+                          else
+                              _r4OtherBars++;
+                      }''')
+              s=replace(s,'            if (!BarsReady())\n                Print("[V51-WARMUP-PENDING]', '''            Print("[V73-R4-WARMUP] H4={0:yyyy-MM-ddTHH:mm:ss} H1={1:yyyy-MM-ddTHH:mm:ss} M30={2:yyyy-MM-ddTHH:mm:ss} M1={3:yyyy-MM-ddTHH:mm:ss}",
+                          _h4Bars.Count == 0 ? DateTime.MinValue : _h4Bars.OpenTimes[0],
+                          _h1Bars.Count == 0 ? DateTime.MinValue : _h1Bars.OpenTimes[0],
+                          _m15Bars.Count == 0 ? DateTime.MinValue : _m15Bars.OpenTimes[0],
+                          _m1Bars.Count == 0 ? DateTime.MinValue : _m1Bars.OpenTimes[0]);
+                      if (!BarsReady())
+                          Print("[V51-WARMUP-PENDING]''')
+          if os.environ.get('V73_R5_DIAGNOSTICS') == '1':
+              for needle, phase in (
+                  ('_h4Bars = MarketData.GetBars', 'before_get_bars'),
+                  ('if (!BarsObjectsReady())', 'after_get_bars'),
+                  ('WarmupBars(_h4Bars,', 'before_warmup'),
+                  ('if (!BarsReady())\n', 'after_warmup'),
+              ):
+                  s=replace(s, '            '+needle, '            Print("[R5-M30] '+phase+'");\n            '+needle)
+              s=replace(s, '            Print("[R5-M30] after_get_bars");', '''            Print("[R5-M30] after_get_bars H4={0} H1={1} M30={2} M1={3}",
+                          _h4Bars != null, _h1Bars != null, _m15Bars != null, _m1Bars != null);''')
+              s=replace(s, '            Print("[R5-M30] after_warmup");', '''            Print("[R5-M30] after_warmup H4={0:yyyy-MM-ddTHH:mm:ss} H1={1:yyyy-MM-ddTHH:mm:ss} M30={2:yyyy-MM-ddTHH:mm:ss} M1={3:yyyy-MM-ddTHH:mm:ss}",
+                          _h4Bars.Count == 0 ? DateTime.MinValue : _h4Bars.OpenTimes[0],
+                          _h1Bars.Count == 0 ? DateTime.MinValue : _h1Bars.OpenTimes[0],
+                          _m15Bars.Count == 0 ? DateTime.MinValue : _m15Bars.OpenTimes[0],
+                          _m1Bars.Count == 0 ? DateTime.MinValue : _m1Bars.OpenTimes[0]);''')
+          core.write_text(s,encoding='utf-8')
+          s=ctx.read_text(encoding='utf-8-sig')
+          # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
+          s=replace(s,'            double h1Atr = Atr(_h1Bars, 14, h1);\n','')
+          s=replace(s,'double atrBase = RollingAtrMean(_m15Bars, 14, m15, 120);','double h1Atr = Atr(_h1Bars, 14, h1);\n            double atrBase = RollingAtrMean(_h1Bars, 14, h1, 120);')
+          s=replace(s,'r.AtrRatio = atrBase > 0 ? atrNow / atrBase : 1.0;','r.AtrRatio = atrBase > 0 ? h1Atr / atrBase : 1.0;')
+          s=replace(s,'r.AtrPercentile = AtrPercentile(_m15Bars, 14, m15, 120);','r.AtrPercentile = AtrPercentile(_h1Bars, 14, h1, 120);')
+          s=replace(s,'r.Efficiency = EfficiencyRatio(_m15Bars.ClosePrices, m15, 20);','r.Efficiency = EfficiencyRatio(_h1Bars.ClosePrices, h1, 20);')
+          ctx.write_text(s,encoding='utf-8')
+          PY
+          python3 "$ROOT/tools/install_v73_r6_observer.py" HarmonyBot-V71
+          test "$(git diff --name-only | wc -l)" -eq 2
+          git diff --check
+          git diff -- HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs HarmonyBot-V71/src/Architecture/HarmonyBotV71.Context.cs > "$E/CHALLENGER.patch"
+          test -s "$E/CHALLENGER.patch"
+          dotnet restore HarmonyBot-V71/HarmonyBotV71.csproj
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --no-restore --nologo
+          test "$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | wc -l)" -eq 1
+          cp "$(find HarmonyBot-V71/bin/Release -type f -name '*.algo' | head -1)" "$A/challenger.algo"
+          cd "$A"
+          sha256sum control.algo challenger.algo > "$E/ALGO_SHA256"
+          printf '%s\n' "$GITHUB_SHA" > "$E/SOURCE_SHA"
+          test "$(cut -d' ' -f1 "$E/ALGO_SHA256" | sort -u | wc -l)" -eq 2
+      - name: R4 bounded FxPro history and native M30 probe
+        if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run V73 R4 bounded runtime probe' }}
+        timeout-minutes: 12
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          python3 HarmonyBot-V71/tools/probe_v73_r4.py "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
+      - name: R5 bounded native route diagnostic
+        if: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run V73 R5 native route diagnostic' || github.event.head_commit.message == 'Run V73 R6 observation diagnostic') }}
+        timeout-minutes: 8
+        env:
+          V73_R5_BROKER_ONLY: "true"
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/v73-r5-minimal"
+          mkdir -p "$P"
+          cp HarmonyBot-V71/tools/V73R5Probe.cs.txt "$P/V73R5Probe.cs"
+          cp HarmonyBot-V71/HarmonyBotV71.csproj "$P/V73R5Probe.csproj"
+          dotnet build "$P/V73R5Probe.csproj" -c Release --nologo -p:AlgoName=HarmonyBot_V73_R5_Probe
+          mapfile -t ALGOS < <(find "$P/bin/Release" -type f -name '*.algo')
+          test "${#ALGOS[@]}" -eq 1
+          python3 HarmonyBot-V71/tools/probe_v73_r5.py "${ALGOS[0]}" "$RUNNER_TEMP/v73-mtf-algos/control.algo" "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
+      - name: Fixed 2018 and 2020 DEV paired backtests
+        # A branch-only workflow can also be triggered by a Director-authorized push.
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B') }}
+        timeout-minutes: 46
+        shell: bash
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+          DEV_ISOLATION_APPROVAL: ${{ vars.V73_DEV_ISOLATION_APPROVAL }}
+          DEV_SOURCE_RUN: ${{ vars.V73_DEV_SNAPSHOT_RUN }}
+          DEV_SHA_2018: ${{ vars.V73_DEV_M1_SHA_2018 }}
+          DEV_SHA_2020: ${{ vars.V73_DEV_M1_SHA_2020 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/v73-mtf-evidence"
+          SOURCE="$RUNNER_TEMP/v73-mtf-input"
+          if [[ "$DEV_ISOLATION_APPROVAL" == V73_MTF_R3 && "$DEV_SOURCE_RUN" =~ ^[0-9]+$ ]]; then
+            if ! gh run download "$DEV_SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name v73-approved-dev-m1 --dir "$SOURCE" > /dev/null 2>&1; then
+              echo '[MTF-PREFLIGHT] approved snapshot download failed'
+            fi
+          fi
+          unset GH_TOKEN
+          python3 HarmonyBot-V71/tools/run_v73_mtf.py "$SOURCE" "$RUNNER_TEMP/v73-mtf-algos" "$E" "$RUNNER_TEMP/v73-mtf-arms"
+      - name: Fixed decision rule, no parameter selection
+        if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B')) }}
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/v73-mtf-evidence" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]);p.mkdir(exist_ok=True)
+          statuses_path=p/"ARM_STATUS.json"
+          statuses=json.loads(statuses_path.read_text()) if statuses_path.exists() else []
+          rows=[]
+          for y in (2018,2020):
+              a=p/f'MTF-{y}-control.json';b=p/f'MTF-{y}-challenger.json'
+              if not (a.exists() and b.exists()):continue
+              u=json.loads(a.read_text());v=json.loads(b.read_text())
+              if any(x.get('execution_contract')!='V73_MTF_R3' for x in (u,v)):continue
+              if not u.get('data_sha256') or u['data_sha256']!=v.get('data_sha256'):continue
+              ar,br=u['report'],v['report']
+              n1,n2=u['funnel']['core_basket_executed_total'],v['funnel']['core_basket_executed_total']
+              checks={'basket_increase':n2>n1,'positive_net_profit_and_improvement':br['net_profit']>max(0,ar['net_profit']),
+               'pf_not_lower':ar['pf_reported'] is not None and br['pf_reported'] is not None and br['pf_reported']>=ar['pf_reported'],
+               'dd_within_constitution_and_not_worse':ar['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct'] is not None and br['max_equity_drawdown_pct']<=min(10,ar['max_equity_drawdown_pct'])}
+              rows.append({'year':y,'checks':checks,'control_dd_gate':'PASS' if ar['max_equity_drawdown_pct']<=10 else 'FAIL','diagnostic_improvement':all(checks.values()),'basket_delta':n2-n1,'net_profit_delta':br['net_profit']-ar['net_profit']})
+          status='BLOCKED' if len(rows)!=2 or len(statuses)!=4 or any(x['status']!='PASS' for x in statuses) else ('PASS' if all(x['diagnostic_improvement'] for x in rows) else 'FAIL')
+          verdict={'schema':'V73_MTF_FIXED_DEV_AB_R3','experiment':'Composite Architecture Challenger','arms':statuses,'diagnostic_improvement':status,'years':rows,'formal_acceptance':'NOT_VERIFIED','tick_proven':False,'no_search':True,'locked_OOF_used':False,'research_universe_disabled_both_arms':True,'source_compatibility':'legacy M15 internal names; actual challenger signal bars M30, H1 regime features, M1 execution'}
+          (p/'VERDICT.json').write_text(json.dumps(verdict,indent=2));print('[MTF-VERDICT]',json.dumps(verdict))
+          if status=='BLOCKED':raise SystemExit(57)
+          PY
+      - name: Upload aggregate research evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v73-h4h1-m30-fixed-dev-ab
+          path: ${{ runner.temp }}/v73-mtf-evidence/
+          retention-days: 14

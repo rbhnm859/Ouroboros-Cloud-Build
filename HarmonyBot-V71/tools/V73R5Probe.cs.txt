@@ -1,0 +1,64 @@
+using System;
+using cAlgo.API;
+
+namespace cAlgo.Robots
+{
+    [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class V73R5Probe : Robot
+    {
+        private ulong _barsHash = 14695981039346656037UL;
+        private int _bars;
+        private int _csvBars;
+        private int _ticks;
+        private DateTime _firstTick;
+        private DateTime _lastTick;
+
+        protected override void OnStart()
+        {
+            Print("[R5-START] utc={0:yyyy-MM-ddTHH:mm:ss}", Server.Time);
+        }
+
+        protected override void OnTick()
+        {
+            if (_ticks == 0) _firstTick = Server.Time;
+            _ticks++;
+            _lastTick = Server.Time;
+        }
+
+        protected override void OnBar()
+        {
+            if (Bars.Count < 2) return;
+            var bar = Bars.Last(1);
+            AddToHash(bar.OpenTime.Ticks);
+            AddToHash(BitConverter.DoubleToInt64Bits(bar.Open));
+            AddToHash(BitConverter.DoubleToInt64Bits(bar.High));
+            AddToHash(BitConverter.DoubleToInt64Bits(bar.Low));
+            AddToHash(BitConverter.DoubleToInt64Bits(bar.Close));
+            AddToHash(BitConverter.DoubleToInt64Bits(bar.TickVolume));
+            _bars++;
+            if (Math.Abs(bar.Open - 1901.00) < 0.000001 &&
+                Math.Abs(bar.Close - 1901.02) < 0.000001)
+                _csvBars++;
+        }
+
+        private void AddToHash(long value)
+        {
+            unchecked
+            {
+                ulong bits = (ulong)value;
+                for (int index = 0; index < 8; index++)
+                {
+                    _barsHash ^= bits & 0xff;
+                    _barsHash *= 1099511628211UL;
+                    bits >>= 8;
+                }
+            }
+        }
+
+        protected override void OnStop()
+        {
+            Print("[R5-END] first={0:yyyy-MM-ddTHH:mm:ss} last={1:yyyy-MM-ddTHH:mm:ss} ticks={2} bars={3} csv={4} fnv={5:X16}",
+                _firstTick, _lastTick, _ticks, _bars, _csvBars, _barsHash);
+        }
+    }
+}
