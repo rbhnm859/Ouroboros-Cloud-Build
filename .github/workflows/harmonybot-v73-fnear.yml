@@ -29,6 +29,16 @@ jobs:
           python -m pip install scipy==1.16.3
           python HarmonyBot-V71/tools/test_v74_fnear_bound.py
           python HarmonyBot-V71/tools/test_v73_event_first.py
+          # Compile the unchanged production session predicate in the pure test harness.
+          {
+            printf '%s\n' 'using System;' 'partial class SessionFixture {' \
+              'private readonly TimeZoneInfo _londonTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");' \
+              'private readonly TimeZoneInfo _newYorkTz = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");' \
+              'public bool Open(DateTime utc) => IsInstitutionalSession(utc);'
+            sed -n '/private bool IsInstitutionalSession/,/private TimeZoneInfo ResolveTimeZone/{ /private TimeZoneInfo ResolveTimeZone/!p; }' \
+              HarmonyBot-V71/src/Architecture/HarmonyBotV71.Safety.cs
+            printf '%s\n' '}'
+          } > HarmonyBot-V74/r18/fnear-tests/SessionFixture.cs
           dotnet run --project HarmonyBot-V74/r18/fnear-tests -c Release
       - name: Build pinned control and FNEAR
         run: |

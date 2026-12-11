@@ -249,6 +249,13 @@ namespace cAlgo.Robots
             }
             catch (Exception ex)
             {
+                if (EnableV73FnearResearch)
+                {
+                    _fnearErrors++;
+                    Print("[FNEAR-ERROR] stage=ONBAR type={0}", ex.GetType().Name);
+                    Stop();
+                    return;
+                }
                 RecordExecutionError("EXCEPTION_ONBAR", ex.GetType().Name + ":" + ex.Message);
             }
         }
@@ -269,6 +276,13 @@ namespace cAlgo.Robots
             }
             catch (Exception ex)
             {
+                if (EnableV73FnearResearch)
+                {
+                    _fnearErrors++;
+                    Print("[FNEAR-ERROR] stage=ONTICK type={0}", ex.GetType().Name);
+                    Stop();
+                    return;
+                }
                 RecordExecutionError("EXCEPTION_ONTICK", ex.GetType().Name + ":" + ex.Message);
             }
         }

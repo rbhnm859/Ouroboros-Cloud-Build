@@ -16,7 +16,7 @@ namespace cAlgo.Robots
             public string Key;
             public string FnearEvent;
             public DateTime FnearBarClose;
-            public double FillNetRr;
+            public double FillNetRr, FnearBid, FnearAsk;
             public string Setup;
             public string Family;
             public string Source;
@@ -97,7 +97,7 @@ namespace cAlgo.Robots
                 bool settled = executed && cause != "CENSORED" && cause != "AMBIGUOUS" && cause != "RUNTIME_DIVERGENCE";
                 double move = t.Direction == TradeDirection.Buy ? exitPx - t.FillPrice : t.FillPrice - exitPx;
                 string result = settled ? ((move - cost) / (t.Risk + cost)).ToString("R", CultureInfo.InvariantCulture) : "NA";
-                Print(FormattableString.Invariant($"[FNEAR-OUTCOME] event={t.FnearEvent} hypothesis={t.Setup} action={t.Key} family={t.Family} source={t.Source} route={t.Route} dir={t.Direction} bar_close={t.FnearBarClose:o} decision={t.DecisionUtc:o} exit={utc:o} expiry={t.DeadlineUtc:o} cause={cause} executed={executed} planned_entry={t.PlannedEntry:R} executable_quote={t.FillPrice:R} stop={t.Stop:R} target={t.Target:R} exit_px={exitPx:R} cost={cost:R} net_r={result} fill_rr={t.FillNetRr:R} min_cap_proxy={t.MinCapitalFeasible}"));
+                Print(FormattableString.Invariant($"[FNEAR-OUTCOME] event={t.FnearEvent} hypothesis={t.Setup} action={t.Key} family={t.Family} source={t.Source} route={t.Route} dir={t.Direction} bar_close={t.FnearBarClose:o} decision={t.DecisionUtc:o} exit={utc:o} expiry={t.DeadlineUtc:o} cause={cause} executed={executed} bid={t.FnearBid:R} ask={t.FnearAsk:R} exit_bid={_symbol.Bid:R} exit_ask={_symbol.Ask:R} entry_spread_pips={t.EntrySpreadPips:R} commission_pips={Math.Max(0, RoundTurnCommissionPips):R} slippage_pips={Math.Max(0, SlippageStressPips):R} pip_size={_symbol.PipSize:R} planned_entry={t.PlannedEntry:R} executable_quote={t.FillPrice:R} stop={t.Stop:R} target={t.Target:R} exit_px={exitPx:R} cost={cost:R} net_r={result} fill_rr={t.FillNetRr:R} min_cap_proxy={t.MinCapitalFeasible}"));
                 V73FnearCount(t.Family, cause);
                 return;
             }
@@ -206,7 +206,7 @@ namespace cAlgo.Robots
                 Setup = opportunity.SetupKey, FnearEvent = opportunity.FnearEventId, FnearBarClose = close,
                 Family = opportunity.Family, Source = source, Route = route, Direction = direction,
                 DecisionUtc = now, DeadlineUtc = expiry, PlannedEntry = plannedEntry, FillPrice = fill,
-                Stop = stop, Target = target, Risk = risk, FillNetRr = rr,
+                Stop = stop, Target = target, Risk = risk, FillNetRr = rr, EntrySpreadPips = spreadPips, FnearBid = bid, FnearAsk = ask,
                 MinCapitalFeasible = _symbol.VolumeInUnitsMin * _symbol.PipValue * PriceToPips(risk + cost) <= 1.0 + 1e-8
             };
 
@@ -214,7 +214,7 @@ namespace cAlgo.Robots
             string reason = null;
             bool terminal = false;
             if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
-                reason = "NO_FILL_QUOTE";
+                reason = "RUNTIME_DIVERGENCE";
             else if (buy ? exitSide <= stop || exitSide >= target : exitSide >= stop || exitSide <= target)
             {
                 reason = "NO_FILL_STRUCTURE_OR_TARGET";
@@ -227,6 +227,7 @@ namespace cAlgo.Robots
                 reason = "DEFER_PRICE";
 
             _v74R18Registered++;
+            Print(FormattableString.Invariant($"[FNEAR-ACTION] event={tracker.FnearEvent} hypothesis={tracker.Setup} action={tracker.Key} decision={now:o}"));
             V73FnearCount(opportunity.Family, "ACTION_ATTEMPT");
             if (reason != null)
             {
@@ -303,8 +304,15 @@ namespace cAlgo.Robots
                 if(!t.Resolved&&now>t.DecisionUtc)
                 {
                     double exitPx=t.Direction==TradeDirection.Buy?bid:ask;
-                    if (t.FnearEvent != null && (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid))
-                        V74R18Emit(t, "RUNTIME_DIVERGENCE", exitPx, now, true);
+                    if (t.FnearEvent != null)
+                    {
+                        bool validQuote = double.IsFinite(bid) && double.IsFinite(ask) && bid > 0 && ask >= bid;
+                        bool buy = t.Direction == TradeDirection.Buy;
+                        string cause = V73FnearTickTerminal(validQuote, now >= t.DeadlineUtc,
+                            IsInstitutionalSession(now), buy ? bid <= t.Stop : ask >= t.Stop,
+                            buy ? bid >= t.Target : ask <= t.Target);
+                        if (cause != null) V74R18Emit(t, cause, exitPx, now, true);
+                    }
                     else if(now>=t.DeadlineUtc)V74R18Emit(t,"TIME_EXPIRE",exitPx,now,true);
                     else if(!IsInstitutionalSession(now))V74R18Emit(t,"SESSION_EXPIRE",exitPx,now,true);
                     else

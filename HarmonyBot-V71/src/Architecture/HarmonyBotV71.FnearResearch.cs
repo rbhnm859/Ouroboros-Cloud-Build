@@ -12,6 +12,10 @@ namespace cAlgo.Robots
         public bool EnableV73FnearResearch { get; set; }
 
         private bool _fnearStarted;
+        private int _fnearErrors, _fnearTerminals, _fnearBars;
+        private DateTime _fnearFirstBar, _fnearLastBar;
+        private readonly HashSet<string> _fnearTerminalEvents = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, DateTime> _fnearEventObserved = new Dictionary<string, DateTime>(StringComparer.Ordinal);
         private readonly HashSet<string> _fnearHypotheses = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _fnearPrimary = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Dictionary<string, long> _fnearFunnel = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -70,7 +74,17 @@ namespace cAlgo.Robots
                 return;
             if (_evaluationStartUtc.HasValue && now < _evaluationStartUtc.Value) return;
 
-            DateTime open = _m15Bars.OpenTimes[m15];
+            DateTime open = _m1Bars.OpenTimes[m1];
+            if (open > _lastM1Closed)
+            {
+                _lastM1Closed = open;
+                DateTime close = DateTime.SpecifyKind(open, DateTimeKind.Utc).AddMinutes(1);
+                if (_fnearBars++ == 0) _fnearFirstBar = close;
+                _fnearLastBar = close;
+                V72HcogProcessM1(m1, close);
+            }
+
+            open = _m15Bars.OpenTimes[m15];
             if (open > _lastM15Closed)
             {
                 _lastM15Closed = open;
@@ -79,20 +93,31 @@ namespace cAlgo.Robots
                     V72HcogTrackRawPool(pool, GetActiveHarmonicState(_h4Bars, H4SwingDepth, 220, 3),
                         GetActiveHarmonicState(_h1Bars, H1SwingDepth, 260, 4), BuildRegimeSnapshot());
             }
-
-            open = _m1Bars.OpenTimes[m1];
-            if (open <= _lastM1Closed) return;
-            _lastM1Closed = open;
-            V72HcogProcessM1(m1, DateTime.SpecifyKind(open, DateTimeKind.Utc).AddMinutes(1));
         }
 
         private void V73FnearTrack(IEnumerable<PatternSignal> pool, HarmonicState h4, HarmonicState h1, RegimeSnapshot regime)
         {
             DateTime now = Server.Time.ToUniversalTime();
+            var liveEvents = new HashSet<string>(_v72Hcog.Values
+                .Where(o => o.Active && !o.V74FailureObserved && o.OverallExpiryUtc > now &&
+                    (o.State == V72HcogState.WAIT_PRZ || o.State == V72HcogState.ACTIVE || o.ProofExpiryUtc > now))
+                .Select(o => o.FnearEventId), StringComparer.Ordinal);
             foreach (var group in pool.GroupBy(V73FnearEventKey, StringComparer.Ordinal))
             {
                 var signals = group.ToList();
                 var families = signals.Select(s => V71FamilyKey(s.PatternName)).Distinct().ToArray();
+                bool known = _fnearEventObserved.TryGetValue(group.Key, out DateTime firstSeen);
+                if (known && (_fnearTerminalEvents.Contains(group.Key) || !liveEvents.Contains(group.Key)))
+                {
+                    _fnearTerminalEvents.Add(group.Key);
+                    foreach (var signal in signals) V73FnearCount(signal.PatternName, "EVENT_TERMINAL_REJECT");
+                    continue;
+                }
+                if (!known)
+                {
+                    firstSeen = now;
+                    _fnearEventObserved.Add(group.Key, firstSeen);
+                }
                 if (!_fnearPrimary.TryGetValue(group.Key, out string primary))
                 {
                     primary = V71FamilyKey(V72HcogSelectPrimary(signals).PatternName);
@@ -102,15 +127,21 @@ namespace cAlgo.Robots
                 foreach (var signal in signals)
                 {
                     string hypothesis = V73FnearHypothesisKey(signal);
-                    if (!_fnearHypotheses.Add(hypothesis)) continue;
                     string family = V71FamilyKey(signal.PatternName);
+                    DateTime expiry = firstSeen.AddMinutes(15.0 * Math.Max(2, Math.Min(V71ExpansionTtlM15Bars, signal.Profile.MaxAgeM15Bars)));
+                    if (now >= expiry)
+                    {
+                        V73FnearCount(family, "HYPOTHESIS_EXPIRY_REJECT");
+                        continue;
+                    }
+                    if (!_fnearHypotheses.Add(hypothesis)) continue;
                     var opportunity = new V72HcogOpportunity
                     {
                         Id = "FNEAR-" + (++_v72HcogSeq).ToString("D7", CultureInfo.InvariantCulture),
                         SetupKey = hypothesis, FnearEventId = group.Key, Signal = signal, Family = family,
                         Hypotheses = string.Join(",", families), Conflict = ClassifyMtfConflict(signal.Direction, h4, h1),
                         Regime = regime, State = V72HcogState.WAIT_PRZ, DetectedUtc = now,
-                        OverallExpiryUtc = now.AddMinutes(15.0 * Math.Max(2, Math.Min(V71ExpansionTtlM15Bars, signal.Profile.MaxAgeM15Bars))),
+                        OverallExpiryUtc = expiry,
                         Direction = signal.Direction, StandaloneAbcd = family == "ABCD",
                         HasAbcdConfluence = families.Contains("ABCD"), HypothesisCount = signals.Count,
                         FamilyCount = families.Length, ParentFamilyCount = families.Count(f => f != "ABCD"),
@@ -121,7 +152,7 @@ namespace cAlgo.Robots
                     };
                     _v72Hcog.Add(opportunity.Id, opportunity);
                     V73FnearCount(family, "REGISTERED");
-                    Print(FormattableString.Invariant($"[FNEAR-HYPOTHESIS] event={group.Key} legacy_event={V73EventIdentityKey(signal)} hypothesis={hypothesis} primary={primary} family={family} event_at={DateTime.SpecifyKind(signal.CompletionTime, DateTimeKind.Utc):o} observed_at={now:o} available_at={now:o} expiry={opportunity.OverallExpiryUtc:o} d={signal.D.Price:R} prz_low={signal.PrzLow:R} prz_high={signal.PrzHigh:R} invalidation={signal.StructuralInvalidation:R}"));
+                    Print(FormattableString.Invariant($"[FNEAR-HYPOTHESIS] event={group.Key} legacy_event={V73EventIdentityKey(signal)} hypothesis={hypothesis} primary={primary} family={family} event_at={DateTime.SpecifyKind(signal.CompletionTime, DateTimeKind.Utc):o} first_seen={firstSeen:o} observed_at={now:o} available_at={now:o} expiry={opportunity.OverallExpiryUtc:o} d={signal.D.Price:R} prz_low={signal.PrzLow:R} prz_high={signal.PrzHigh:R} invalidation={signal.StructuralInvalidation:R}"));
                 }
             }
         }
@@ -180,11 +211,12 @@ namespace cAlgo.Robots
 
         private void V73FnearRetire(V72HcogOpportunity opportunity, string reason)
         {
+            if (!_v72Hcog.Remove(opportunity.Id)) throw new InvalidOperationException("duplicate hypothesis terminal");
             opportunity.Active = false;
-            _v72Hcog.Remove(opportunity.Id);
+            _fnearTerminals++;
             V73FnearCount(opportunity.Family, reason);
-            Print("[FNEAR-TERMINAL] event={0} hypothesis={1} family={2} stage={3} reason={4}",
-                opportunity.FnearEventId, opportunity.SetupKey, opportunity.Family, opportunity.State, reason);
+            Print("[FNEAR-TERMINAL] event={0} hypothesis={1} family={2} stage={3} reason={4} utc={5:o}",
+                opportunity.FnearEventId, opportunity.SetupKey, opportunity.Family, opportunity.State, reason, Server.Time.ToUniversalTime());
         }
 
         private void V73FnearSeal()
@@ -194,7 +226,7 @@ namespace cAlgo.Robots
             V74R18Seal();
             foreach (var stage in _fnearFunnel.OrderBy(k => k.Key, StringComparer.Ordinal))
                 Print("[FNEAR-FUNNEL] {0} count={1}", stage.Key, stage.Value);
-            Print("[FNEAR-END] events={0} hypotheses={1} capital=false", _fnearPrimary.Count, _fnearHypotheses.Count);
+            Print(FormattableString.Invariant($"[FNEAR-END] events={_fnearPrimary.Count} hypotheses={_fnearHypotheses.Count} terminals={_fnearTerminals} registered={_v74R18Registered} resolved={_v74R18Resolved} nofill={_v74R18NoFill} censored={_v74R18Censored} divergence={_v74R18Divergence} errors={_fnearErrors} bars={_fnearBars} first={_fnearFirstBar:o} last={_fnearLastBar:o} capital=false"));
         }
     }
 }

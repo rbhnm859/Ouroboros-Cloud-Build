@@ -4,6 +4,15 @@ namespace cAlgo.Robots
 {
     public partial class HarmonyBotV71
     {
+        internal static string V73FnearTickTerminal(bool validQuote, bool expired, bool sessionOpen, bool stop, bool target)
+        {
+            if (!validQuote) return "RUNTIME_DIVERGENCE";
+            if (expired) return "TIME_EXPIRE";
+            if (!sessionOpen) return "SESSION_EXPIRE";
+            if (stop) return "SL_FIRST";
+            return target ? "TP_FIRST" : null;
+        }
+
         internal static double V73FnearNetRr(bool buy, double entry, double stop, double target, double cost)
         {
             double risk = buy ? entry - stop : stop - entry;
