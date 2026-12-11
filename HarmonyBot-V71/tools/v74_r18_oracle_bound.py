@@ -361,7 +361,14 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('root')
     ap.add_argument('out')
+    ap.add_argument('--fnear-log', action='store_true', help='read root as a sealed FNEAR native log')
     args=ap.parse_args()
+    if args.fnear_log:
+        from v74_fnear_bound import evaluate_log
+        out=pathlib.Path(args.out)
+        out.mkdir(parents=True,exist_ok=True)
+        (out/'FNEAR_NECESSARY_BOUND.json').write_text(json.dumps(evaluate_log(args.root),indent=2,allow_nan=False)+'\n')
+        return
     start=time.monotonic()
     out=pathlib.Path(args.out);out.mkdir(parents=True,exist_ok=True)
     records,counts,outcome_stats=prepare(args.root)

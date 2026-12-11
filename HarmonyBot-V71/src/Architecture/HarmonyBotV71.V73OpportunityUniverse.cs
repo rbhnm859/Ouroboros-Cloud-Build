@@ -263,15 +263,25 @@ namespace cAlgo.Robots
 
                                     foreach(var profile in _profiles)
                                     {
+                                        V73FnearCount(profile.Name, "PIVOT_TOPOLOGY");
                                         string rejectReason;
                                         if(!V71ExpansionPrimaryContractPass(profile,x,a,b,c,d,atr,out rejectReason))
+                                        {
+                                            if (EnableV73FnearResearch) V73FnearCount(profile.Name, "PRIMARY_" + rejectReason);
                                             continue;
+                                        }
+                                        V73FnearCount(profile.Name, "PRIMARY_CONTRACT_PASS");
 
                                         PatternSignal sig;
                                         if(!TryMatchProfile(profile,x,a,b,c,d,atr,_m15Bars.OpenTimes[d.Index],"M15",depth,out sig,false))
+                                        {
+                                            V73FnearCount(profile.Name, "MATCH_REJECT");
                                             continue;
+                                        }
+                                        V73FnearCount(profile.Name, "MATCHED_GEOMETRY_PRZ");
                                         if(m15Index-d.Index>Math.Max(2,profile.MaxAgeM15Bars))
                                             continue;
+                                        V73FnearCount(profile.Name, "COMPLETION_AGE_PASS");
                                         all.Add(sig);
                                     }
                                 }
@@ -280,6 +290,9 @@ namespace cAlgo.Robots
                     }
                 }
             }
+
+            if (EnableV73FnearResearch)
+                return V73FnearSelect(all, Math.Max(128, Math.Min(1024, defaultLimit * 8)));
 
             // Preserve family interpretation first, then canonicalize exact geometry.
             // No PnL, year, route profitability or capital availability enters this pool.

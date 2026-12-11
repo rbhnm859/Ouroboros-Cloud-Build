@@ -14,6 +14,9 @@ namespace cAlgo.Robots
         private sealed class V74R18OutcomeTracker
         {
             public string Key;
+            public string FnearEvent;
+            public DateTime FnearBarClose;
+            public double FillNetRr;
             public string Setup;
             public string Family;
             public string Source;
@@ -88,6 +91,17 @@ namespace cAlgo.Robots
             if(cause=="CENSORED")_v74R18Censored++;
             if(cause=="RUNTIME_DIVERGENCE")_v74R18Divergence++;
 
+            if (t.FnearEvent != null)
+            {
+                double cost = PipsToPrice(V74R18ExtraCostPips());
+                bool settled = executed && cause != "CENSORED" && cause != "AMBIGUOUS" && cause != "RUNTIME_DIVERGENCE";
+                double move = t.Direction == TradeDirection.Buy ? exitPx - t.FillPrice : t.FillPrice - exitPx;
+                string result = settled ? ((move - cost) / (t.Risk + cost)).ToString("R", CultureInfo.InvariantCulture) : "NA";
+                Print(FormattableString.Invariant($"[FNEAR-OUTCOME] event={t.FnearEvent} hypothesis={t.Setup} action={t.Key} family={t.Family} source={t.Source} route={t.Route} dir={t.Direction} bar_close={t.FnearBarClose:o} decision={t.DecisionUtc:o} exit={utc:o} expiry={t.DeadlineUtc:o} cause={cause} executed={executed} planned_entry={t.PlannedEntry:R} executable_quote={t.FillPrice:R} stop={t.Stop:R} target={t.Target:R} exit_px={exitPx:R} cost={cost:R} net_r={result} fill_rr={t.FillNetRr:R} min_cap_proxy={t.MinCapitalFeasible}"));
+                V73FnearCount(t.Family, cause);
+                return;
+            }
+
             V74R15ResearchPrint(
                 "[V74-R18-OUTCOME] schema=V74_R18_OUTCOME_V1 setup={0} family={1} source={2} route={3} dir={4} decision={5} exit={6} cause={7} executed={8} planned_entry={9} fill={10} stop={11} target={12} exit_px={13} risk={14} gross_r={15} net_r={16} planned_rr={17} entry_spread_pips={18} extra_cost_pips={19} min_cap_feasible={20}",
                 t.Setup,t.Family,t.Source,t.Route,t.Direction==TradeDirection.Buy?"BUY":"SELL",
@@ -112,6 +126,11 @@ namespace cAlgo.Robots
             TradeDirection direction,double plannedEntry,double stop,double target,double plannedRisk,double plannedNetRr)
         {
             if(!EnableV74R18OutcomeResearch||o==null||direction==TradeDirection.Neutral)return;
+            if (EnableV73FnearResearch)
+            {
+                V74FnearRegister(o, i, source, route, direction, plannedEntry, stop, target);
+                return;
+            }
             string key=V74R18OutcomeKey(o.SetupKey,source,route);
             if(!_v74R18Seen.Add(key))return;
 
@@ -159,39 +178,108 @@ namespace cAlgo.Robots
                 minCapFeasible?"true":"false");
         }
 
-        private void V74R18SyncOpportunity(V72HcogOpportunity o,int i)
+        private void V74FnearRegister(V72HcogOpportunity opportunity, int index, string source, string route,
+            TradeDirection direction, double plannedEntry, double stop, double target)
+        {
+            DateTime close = V74R18DecisionUtc(index);
+            DateTime now = Server.Time.ToUniversalTime();
+            if (close > now || close <= opportunity.DetectedUtc) return;
+
+            string routeKey = V74R18OutcomeKey(opportunity.SetupKey, source, route);
+            if (_v74R18Seen.Contains(routeKey)) return;
+            DateTime expiry = opportunity.OverallExpiryUtc;
+            DateTime horizon = opportunity.EntryUtc.AddMinutes(180);
+            if (horizon < expiry) expiry = horizon;
+            if (now >= expiry) return;
+            // Confirmed proof can defer only within its original proof window.
+            if (source == "CONFIRMED" && now >= opportunity.ProofExpiryUtc) return;
+
+            double bid = _symbol.Bid, ask = _symbol.Ask;
+            double fill = direction == TradeDirection.Buy ? ask : bid;
+            double exitSide = direction == TradeDirection.Buy ? bid : ask;
+            double spreadPips = PriceToPips(ask - bid), cost = PipsToPrice(V74R18ExtraCostPips());
+            double risk = Math.Abs(fill - stop);
+            double rr = V73FnearNetRr(direction == TradeDirection.Buy, fill, stop, target, cost);
+            var tracker = new V74R18OutcomeTracker
+            {
+                Key = routeKey + "|" + close.Ticks.ToString(CultureInfo.InvariantCulture),
+                Setup = opportunity.SetupKey, FnearEvent = opportunity.FnearEventId, FnearBarClose = close,
+                Family = opportunity.Family, Source = source, Route = route, Direction = direction,
+                DecisionUtc = now, DeadlineUtc = expiry, PlannedEntry = plannedEntry, FillPrice = fill,
+                Stop = stop, Target = target, Risk = risk, FillNetRr = rr,
+                MinCapitalFeasible = _symbol.VolumeInUnitsMin * _symbol.PipValue * PriceToPips(risk + cost) <= 1.0 + 1e-8
+            };
+
+            bool buy = direction == TradeDirection.Buy;
+            string reason = null;
+            bool terminal = false;
+            if (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid)
+                reason = "NO_FILL_QUOTE";
+            else if (buy ? exitSide <= stop || exitSide >= target : exitSide >= stop || exitSide <= target)
+            {
+                reason = "NO_FILL_STRUCTURE_OR_TARGET";
+                terminal = true;
+            }
+            else if (!IsInstitutionalSession(now)) reason = "DEFER_SESSION";
+            else if (spreadPips > MaxSpreadPips) reason = "DEFER_SPREAD";
+            else if (!V74R18GeometryValid(direction, fill, stop, target) ||
+                PriceToPips(risk) < MinStopLossPips || !(rr >= Math.Max(2.0, MinimumNetRR)))
+                reason = "DEFER_PRICE";
+
+            _v74R18Registered++;
+            V73FnearCount(opportunity.Family, "ACTION_ATTEMPT");
+            if (reason != null)
+            {
+                if (terminal) _v74R18Seen.Add(routeKey);
+                V74R18Emit(tracker, reason, exitSide, now, false);
+                return;
+            }
+
+            _v74R18Seen.Add(routeKey);
+            _v74R18Active.Add(tracker);
+            V73FnearCount(opportunity.Family, "EXECUTABLE");
+        }
+
+        private void V74R18SyncOpportunity(V72HcogOpportunity o,int i,bool failureOnly=false)
         {
             if(!EnableV74R18OutcomeResearch||o==null)return;
 
-            for(int k=0;k<V74SequentialKey.Length;k++)
-                if(o.V74SequentialActive[k]&&o.V74SequentialEntryBar[k]>=0)
-                    V74R18Register(o,i,"EARLY",V74SequentialKey[k],o.Direction,
-                        o.V74SequentialEntry[k],o.V74SequentialStop[k],o.V74SequentialTarget[k],
-                        o.V74SequentialRisk[k],o.V74SequentialNetRr[k]);
+            if (EnableV73FnearResearch && !failureOnly)
+                V74R18Register(o, i, "CONFIRMED", "BOS_RETEST", o.Direction,
+                    o.Entry, o.Stop, o.Target, o.RiskDistance, o.NetRr);
+            if (!failureOnly)
+            {
+                for(int k=0;k<V74SequentialKey.Length;k++)
+                    if(o.V74SequentialActive[k]&&o.V74SequentialEntryBar[k]>=0)
+                        V74R18Register(o,i,"EARLY",V74SequentialKey[k],o.Direction,
+                            o.V74SequentialEntry[k],o.V74SequentialStop[k],o.V74SequentialTarget[k],
+                            o.V74SequentialRisk[k],o.V74SequentialNetRr[k]);
 
-            for(int k=0;k<V74LateAuctionKey.Length;k++)
-                if(o.V74LateAuctionActive[k]&&o.V74LateAuctionEntryBar[k]>=0)
-                    V74R18Register(o,i,"LATE",V74LateAuctionKey[k],o.Direction,
-                        o.V74LateAuctionEntry[k],o.V74LateAuctionStop[k],o.V74LateAuctionTarget[k],
-                        o.V74LateAuctionRisk[k],o.V74LateAuctionNetRr[k]);
+                for(int k=0;k<V74LateAuctionKey.Length;k++)
+                    if(o.V74LateAuctionActive[k]&&o.V74LateAuctionEntryBar[k]>=0)
+                        V74R18Register(o,i,"LATE",V74LateAuctionKey[k],o.Direction,
+                            o.V74LateAuctionEntry[k],o.V74LateAuctionStop[k],o.V74LateAuctionTarget[k],
+                            o.V74LateAuctionRisk[k],o.V74LateAuctionNetRr[k]);
 
-            for(int k=0;k<V74SurvivalFreshKey.Length;k++)
-                if(o.V74SurvivalFreshActive[k]&&o.V74SurvivalFreshEntryBar[k]>=0)
-                    V74R18Register(o,i,"SURVIVAL",V74SurvivalFreshKey[k],o.Direction,
-                        o.V74SurvivalFreshEntry[k],o.V74SurvivalFreshStop[k],o.V74SurvivalFreshTarget[k],
-                        o.V74SurvivalFreshRisk[k],o.V74SurvivalFreshNetRr[k]);
+                for(int k=0;k<V74SurvivalFreshKey.Length;k++)
+                    if(o.V74SurvivalFreshActive[k]&&o.V74SurvivalFreshEntryBar[k]>=0)
+                        V74R18Register(o,i,"SURVIVAL",V74SurvivalFreshKey[k],o.Direction,
+                            o.V74SurvivalFreshEntry[k],o.V74SurvivalFreshStop[k],o.V74SurvivalFreshTarget[k],
+                            o.V74SurvivalFreshRisk[k],o.V74SurvivalFreshNetRr[k]);
 
-            for(int k=0;k<V74HighConvictionKey.Length;k++)
-                if(o.V74HighConvictionActive[k]&&o.V74HighConvictionEntryBar[k]>=0)
-                    V74R18Register(o,i,"SURVIVAL",V74HighConvictionKey[k],o.Direction,
-                        o.V74HighConvictionEntry[k],o.V74HighConvictionStop[k],o.V74HighConvictionTarget[k],
-                        o.V74HighConvictionRisk[k],o.V74HighConvictionNetRr[k]);
+                for(int k=0;k<V74HighConvictionKey.Length;k++)
+                    if(o.V74HighConvictionActive[k]&&o.V74HighConvictionEntryBar[k]>=0)
+                        V74R18Register(o,i,"SURVIVAL",V74HighConvictionKey[k],o.Direction,
+                            o.V74HighConvictionEntry[k],o.V74HighConvictionStop[k],o.V74HighConvictionTarget[k],
+                            o.V74HighConvictionRisk[k],o.V74HighConvictionNetRr[k]);
 
-            for(int k=0;k<V74ReactionCommitKey.Length;k++)
-                if(o.V74ReactionCommitActive[k]&&o.V74ReactionCommitEntryBar[k]>=0)
-                    V74R18Register(o,i,"REACTION",V74ReactionCommitKey[k],o.Direction,
-                        o.V74ReactionCommitEntry[k],o.V74ReactionCommitStop[k],o.V74ReactionCommitTarget[k],
-                        o.V74ReactionCommitRisk[k],o.V74ReactionCommitNetRr[k]);
+                for(int k=0;k<V74ReactionCommitKey.Length;k++)
+                    if(o.V74ReactionCommitActive[k]&&o.V74ReactionCommitEntryBar[k]>=0)
+                        V74R18Register(o,i,"REACTION",V74ReactionCommitKey[k],o.Direction,
+                            o.V74ReactionCommitEntry[k],o.V74ReactionCommitStop[k],o.V74ReactionCommitTarget[k],
+                            o.V74ReactionCommitRisk[k],o.V74ReactionCommitNetRr[k]);
+
+            }
 
             if(o.V74FailureFreshActive&&o.V74FailureEntryBar>=0)
             {
@@ -215,7 +303,9 @@ namespace cAlgo.Robots
                 if(!t.Resolved&&now>t.DecisionUtc)
                 {
                     double exitPx=t.Direction==TradeDirection.Buy?bid:ask;
-                    if(now>=t.DeadlineUtc)V74R18Emit(t,"TIME_EXPIRE",exitPx,now,true);
+                    if (t.FnearEvent != null && (!double.IsFinite(bid) || !double.IsFinite(ask) || bid <= 0 || ask < bid))
+                        V74R18Emit(t, "RUNTIME_DIVERGENCE", exitPx, now, true);
+                    else if(now>=t.DeadlineUtc)V74R18Emit(t,"TIME_EXPIRE",exitPx,now,true);
                     else if(!IsInstitutionalSession(now))V74R18Emit(t,"SESSION_EXPIRE",exitPx,now,true);
                     else
                     {
@@ -232,7 +322,7 @@ namespace cAlgo.Robots
 
         private void V74R18FinalizeOpportunity(V72HcogOpportunity o,string result)
         {
-            if(!EnableV74R18OutcomeResearch||o==null)return;
+            if(!EnableV74R18OutcomeResearch||o==null||EnableV73FnearResearch)return;
             string prefix=(o.SetupKey??"")+"|";
             DateTime now=Server.Time.ToUniversalTime();
             for(int j=_v74R18Active.Count-1;j>=0;j--)

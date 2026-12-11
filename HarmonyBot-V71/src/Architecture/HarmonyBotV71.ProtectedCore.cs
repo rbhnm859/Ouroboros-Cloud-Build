@@ -14,6 +14,14 @@ namespace cAlgo.Robots
     {
         protected override void OnStart()
         {
+            if (EnableV73FnearResearch && (!IsBacktesting || !EnableV73OpportunityUniverse ||
+                !EnableV74R18OutcomeResearch || !string.Equals(SymbolName, "XAUUSD", StringComparison.Ordinal)))
+            {
+                Print("[FNEAR-BLOCKED] requires a backtest, XAUUSD, V73 universe and R18 research");
+                Stop();
+                return;
+            }
+
             _symbol = Symbols.GetSymbol(SymbolName);
             if (_symbol == null)
             {
@@ -64,6 +72,13 @@ namespace cAlgo.Robots
             _initialEquity = Account.Equity;
             _initialCapitalEligible = _initialEquity + 1e-8 >= MinimumSupportedEquity;
             _equityPeak = Account.Equity;
+            if (EnableV73FnearResearch)
+            {
+                _fnearStarted = true;
+                Print("[FNEAR-START] mode=NO_CAPITAL signal=M15");
+                return;
+            }
+
             ResetDaily(true);
 
             Positions.Closed += OnPositionClosed;
@@ -109,6 +124,11 @@ namespace cAlgo.Robots
 
         protected override void OnStop()
         {
+            if (EnableV73FnearResearch)
+            {
+                if (_fnearStarted) V73FnearSeal();
+                return;
+            }
             V72HcogFinalizeAndPrint();
             V71FinalizeExpansionShadows();
             CancelAllOwnPending("BOT_STOP");
@@ -216,6 +236,11 @@ namespace cAlgo.Robots
             try
             {
                 if (!BarsReady()) return;
+                if (EnableV73FnearResearch)
+                {
+                    if (_fnearStarted) V73FnearOnBar();
+                    return;
+                }
                 ResetDaily(false);
                 UpdateRiskLocks();
 
@@ -232,6 +257,11 @@ namespace cAlgo.Robots
         {
             try
             {
+                if (EnableV73FnearResearch)
+                {
+                    if (_fnearStarted) V74R18OnTick();
+                    return;
+                }
                 ResetDaily(false);
                 UpdateRiskLocks();
                 if (EnableV74R18OutcomeResearch) V74R18OnTick();

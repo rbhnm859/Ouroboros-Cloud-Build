@@ -211,7 +211,7 @@ namespace cAlgo.Robots
 
         private sealed class V72HcogOpportunity
         {
-            public string Id, SetupKey, Family, Hypotheses, Lane, Result;
+            public string Id, SetupKey, Family, Hypotheses, Lane, Result, FnearEventId;
             public PatternSignal Signal;
             public MtfConflict Conflict;
             public RegimeSnapshot Regime;
@@ -404,6 +404,11 @@ namespace cAlgo.Robots
         private void V72HcogTrackRawPool(IEnumerable<PatternSignal> pool,HarmonicState h4,HarmonicState h1,RegimeSnapshot regime)
         {
             if(!EnableV72HcogAlpha && !EnableV72HcapAlpha && !EnableV73OpportunityUniverse && !EnableV74ExternalPolicy && !EnableV74EmbeddedPolicy)return;
+            if (EnableV73FnearResearch)
+            {
+                V73FnearTrack(pool, h4, h1, regime);
+                return;
+            }
             // Event-native identity: alternate X/A/B/C geometries ending at the
             // same direction/time/D pivot are hypotheses of one harmonic completion.
             bool eventNative=EnableV73OpportunityUniverse||EnableV74ExternalPolicy||EnableV74EmbeddedPolicy;
@@ -510,6 +515,11 @@ namespace cAlgo.Robots
             o.Regime=BuildRegimeSnapshot();
             o.V74R15AnchorIndex=LastClosedIndex(_m1Bars);
             o.V74FeatureCsv=string.Join(",",V74ResearchFeatures(o).Select(v=>v.ToString("R",System.Globalization.CultureInfo.InvariantCulture)));
+            if (EnableV73FnearResearch)
+            {
+                V73FnearCount(o.Family, "CAUSAL_PROOF");
+                return true;
+            }
             if(EnableV74ExternalPolicy||EnableV74EmbeddedPolicy)V74FrozenPolicyScoreOpportunity(o); else V72HcapScoreOpportunity(o);
             o.CoreOverlapAtEntry=V71CoreHasActiveThesis()||_activeSetupOwners.ContainsKey(o.SetupKey)||_executedSetupKeys.Contains(o.SetupKey);
             if(o.CoreOverlapAtEntry)_v72HcogCoreOverlapAtEntry++;_v72HcogProofs++;_v72HcogArmed++;if(lane=="HCOG_FAILURE_CONTINUATION")_v72HcogFailureArmed++;
@@ -2046,7 +2056,9 @@ namespace cAlgo.Robots
             V74FinalizeCausalSequentialDelayedCommit(o,close);
             V74FinalizeTrueLateEntryAuction(o,close);
             if(EnableV74R18OutcomeResearch)V74R18FinalizeOpportunity(o,result);
-            o.Result=result;o.Active=false;o.State=V72HcogState.CLOSED;_v72HcogClosed++;V72HcogRecord(o,r);
+            o.Result=result;o.Active=false;o.State=V72HcogState.CLOSED;
+            if (EnableV73FnearResearch) return;
+            _v72HcogClosed++;V72HcogRecord(o,r);
             V74R15ResearchPrint("[V72-HCOG-OUTCOME] id={0} setup={1} family={2} lane={3} abcd={4} coreOverlap={5} r={6:F6} mfeR={7:F6} maeR={8:F6} bars={9} result={10} hcapSelected={11} q={12:F9} lcb={13:F9} hold={14:F3} features={15} v74features={16}",
                 o.Id,o.SetupKey,o.Family,o.Lane,o.HasAbcdConfluence,o.CoreOverlapAtEntry,r,o.MfeR,o.MaeR,o.BarsActive,result,
                 o.HcapSelected,o.HcapQ,o.HcapLcb,o.HcapHoldBars,string.IsNullOrWhiteSpace(o.HcapFeatureCsv)?"NONE":o.HcapFeatureCsv,
@@ -2195,7 +2207,14 @@ namespace cAlgo.Robots
             V74UpdateCausalSequentialDelayedCommit(o,i,stop,target);
             V74UpdateTrueLateEntryAuction(o,i,stop,target);
             V74UpdatePostStopFailureContinuation(o,i,stop);
-            if(EnableV74R18OutcomeResearch)V74R18SyncOpportunity(o,i);
+            if (EnableV73FnearResearch)
+            {
+                if (!stop && !target && !V72HcogStructuralBreak(i, o.Signal))
+                    V74R18SyncOpportunity(o, i);
+                else if (o.V74FailureFreshActive && o.V74FailureEntryBar == i)
+                    V74R18SyncOpportunity(o, i, failureOnly: true);
+            }
+            else if(EnableV74R18OutcomeResearch)V74R18SyncOpportunity(o,i);
 
             // A structural stop still fixes the original reversal payoff at -1R,
             // but qualification research keeps the event alive to observe a distinct
@@ -2213,6 +2232,11 @@ namespace cAlgo.Robots
         private void V72HcogProcessM1(int i,DateTime utc)
         {
             if((!EnableV72HcogAlpha&&!EnableV72HcapAlpha&&!EnableV73OpportunityUniverse&&!EnableV74ExternalPolicy&&!EnableV74EmbeddedPolicy)||i<3)return;
+            if (EnableV73FnearResearch)
+            {
+                V73FnearProcessM1(i, utc);
+                return;
+            }
             foreach(var o in _v72Hcog.Values.Where(x=>x.Active).ToList())
             {
                 if(utc<=o.DetectedUtc)continue;if(o.State==V72HcogState.ACTIVE){V72HcogProcessActive(i,utc,o);continue;}
