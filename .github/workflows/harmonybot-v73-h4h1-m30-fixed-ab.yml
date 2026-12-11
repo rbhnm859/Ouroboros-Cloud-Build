@@ -29,7 +29,7 @@ jobs:
           test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
           BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
           git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md'
-          if [[ "${{ github.event_name }}" != push || "${{ github.sha }}" != "$(git log -1 --format=%H --grep='^Run V73 R4 bounded runtime probe$')" ]]; then
+          if [[ "${{ github.event_name }}" != push || "$(git log -1 --format=%s)" != "Run V73 R5 native route diagnostic" ]]; then
             python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
             python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
             bash -n HarmonyBot-V71/tools/run_backtest.sh
@@ -57,6 +57,9 @@ jobs:
           cd "$RUNNER_TEMP/v73-mtf-challenger"
           if [[ "$(git log -1 --format=%s)" == 'Run V73 R4 bounded runtime probe' ]]; then
             export V73_R4_DIAGNOSTICS=1
+          fi
+          if [[ "$(git log -1 --format=%s)" == 'Run V73 R5 native route diagnostic' ]]; then
+            export V73_R5_DIAGNOSTICS=1
           fi
           python3 - <<'PY'
           import os
@@ -127,6 +130,14 @@ jobs:
                           _m1Bars.Count == 0 ? DateTime.MinValue : _m1Bars.OpenTimes[0]);
                       if (!BarsReady())
                           Print("[V51-WARMUP-PENDING]''')
+          if os.environ.get('V73_R5_DIAGNOSTICS') == '1':
+              for needle, phase in (
+                  ('_h4Bars = MarketData.GetBars', 'before_get_bars'),
+                  ('if (!BarsObjectsReady())', 'after_get_bars'),
+                  ('WarmupBars(_h4Bars,', 'before_warmup'),
+                  ('if (!BarsReady())\n', 'after_warmup'),
+              ):
+                  s=replace(s, '            '+needle, '            Print("[R5-M30] '+phase+'");\n            '+needle)
           core.write_text(s,encoding='utf-8')
           s=ctx.read_text(encoding='utf-8-sig')
           # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
@@ -158,6 +169,23 @@ jobs:
           CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
         run: |
           python3 HarmonyBot-V71/tools/probe_v73_r4.py "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
+      - name: R5 one-day native route diagnostic
+        if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run V73 R5 native route diagnostic' }}
+        timeout-minutes: 8
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/v73-r5-minimal"
+          mkdir -p "$P"
+          cp HarmonyBot-V71/tools/V73R5Probe.cs.txt "$P/V73R5Probe.cs"
+          cp HarmonyBot-V71/HarmonyBotV71.csproj "$P/V73R5Probe.csproj"
+          dotnet build "$P/V73R5Probe.csproj" -c Release --nologo -p:AlgoName=HarmonyBot_V73_R5_Probe
+          mapfile -t ALGOS < <(find "$P/bin/Release" -type f -name '*.algo')
+          test "${#ALGOS[@]}" -eq 1
+          python3 HarmonyBot-V71/tools/probe_v73_r5.py "${ALGOS[0]}" "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
       - name: Fixed 2018 and 2020 DEV paired backtests
         # A branch-only workflow can also be triggered by a Director-authorized push.
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B') }}

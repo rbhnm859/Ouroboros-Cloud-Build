@@ -1,0 +1,52 @@
+using System;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using cAlgo.API;
+
+namespace cAlgo.Robots
+{
+    [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class V73R5Probe : Robot
+    {
+        private readonly IncrementalHash _barsHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private int _bars;
+        private int _csvBars;
+        private int _ticks;
+        private DateTime _firstTick;
+        private DateTime _lastTick;
+
+        protected override void OnStart()
+        {
+            Print("[R5-START] utc={0:yyyy-MM-ddTHH:mm:ss}", Server.Time);
+        }
+
+        protected override void OnTick()
+        {
+            if (_ticks == 0) _firstTick = Server.Time;
+            _ticks++;
+            _lastTick = Server.Time;
+        }
+
+        protected override void OnBar()
+        {
+            if (Bars.Count < 2) return;
+            var bar = Bars.Last(1);
+            _bars++;
+            if (Math.Abs(bar.Open - 1901.00) < 0.000001 &&
+                Math.Abs(bar.Close - 1901.02) < 0.000001)
+                _csvBars++;
+            string row = string.Format(CultureInfo.InvariantCulture,
+                "{0:O}|{1:R}|{2:R}|{3:R}|{4:R}|{5:R}\n",
+                bar.OpenTime, bar.Open, bar.High, bar.Low, bar.Close, bar.TickVolume);
+            _barsHash.AppendData(Encoding.UTF8.GetBytes(row));
+        }
+
+        protected override void OnStop()
+        {
+            Print("[R5-END] first={0:yyyy-MM-ddTHH:mm:ss} last={1:yyyy-MM-ddTHH:mm:ss} ticks={2} bars={3} csv={4} sha={5}",
+                _firstTick, _lastTick, _ticks, _bars, _csvBars, Convert.ToHexString(_barsHash.GetHashAndReset()));
+            _barsHash.Dispose();
+        }
+    }
+}
