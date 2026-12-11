@@ -1,0 +1,56 @@
+{
+  "schema": "V73_V74_ONE_SHOT_PREFLIGHT_V1",
+  "baseline_sha": "f786b90063a43a5a4dac35a86350ecd8e8b5d3cd",
+  "research_base_sha": "c46b63503aa1a99d166137e2deac7056a556c2d5",
+  "custody_manifest_sha256": "69040fe5c5811bed65fb597d30fc8b9466ecf8014abc5d9804df62fc8cc5e14a",
+  "original_snapshot_run": {
+    "id": 36820229028,
+    "artifact_count_observed": 0,
+    "status": "BLOCKED"
+  },
+  "pinned_r18_run": {
+    "id": 37824462498,
+    "remaining_artifacts": [
+      "V74-R18-SEMANTIC-VERDICT"
+    ],
+    "annual_outcomes_available": false,
+    "status": "BLOCKED"
+  },
+  "alternative_dev_run": {
+    "id": 41220758205,
+    "source_sha": "17a224cefe6d13f7603d01f62796e0c858f5b009",
+    "dev_artifact_names": [
+      "v74-r18-semantic-Y2016",
+      "v74-r18-semantic-Y2017",
+      "v74-r18-semantic-Y2018",
+      "v74-r18-semantic-Y2019",
+      "v74-r18-semantic-Y2020"
+    ],
+    "sample_download_year": 2018,
+    "download_result": "Forbidden",
+    "equivalence_to_pinned_source": "NOT VERIFIED"
+  },
+  "releases_observed": 0,
+  "local_artifact_review": "R12/R13/R14/R15 ZIP directory metadata inspected only; no annual raw outcome members identified",
+  "bounds": {
+    "A_event_unique": "NOT VERIFIED",
+    "B_execution_and_single_basket": "NOT VERIFIED",
+    "C_temporal_causal_selection": "NOT VERIFIED"
+  },
+  "joint_feasibility": {
+    "n250": null,
+    "positive_baskets175": null,
+    "mean_r090": null,
+    "pf_r330": null,
+    "avg_rr230": null,
+    "status": "BLOCKED"
+  },
+  "first_verified_limitation": "RAW_DEV_EVIDENCE_CUSTODY",
+  "strategy_bottleneck": "NOT VERIFIED",
+  "architecture_change": "NOT STARTED: evidence precondition unsatisfied",
+  "protected_data_read": false,
+  "market_downloaded": false,
+  "tests_run": [],
+  "ci_dispatched": false,
+  "trading_actions": false
+}
