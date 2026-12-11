@@ -193,7 +193,7 @@ jobs:
           dotnet build "$P/V73R5Probe.csproj" -c Release --nologo -p:AlgoName=HarmonyBot_V73_R5_Probe
           mapfile -t ALGOS < <(find "$P/bin/Release" -type f -name '*.algo')
           test "${#ALGOS[@]}" -eq 1
-          python3 HarmonyBot-V71/tools/probe_v73_r5.py "${ALGOS[0]}" "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
+          python3 HarmonyBot-V71/tools/probe_v73_r5.py "${ALGOS[0]}" "$RUNNER_TEMP/v73-mtf-algos/control.algo" "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
       - name: Fixed 2018 and 2020 DEV paired backtests
         # A branch-only workflow can also be triggered by a Director-authorized push.
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B') }}

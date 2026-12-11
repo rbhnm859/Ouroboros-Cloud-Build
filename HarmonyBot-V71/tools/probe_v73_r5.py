@@ -26,7 +26,7 @@ def cache_receipt(directory):
     return {"files": len(files), "sha256": hashlib.sha256(content.encode()).hexdigest() if files else None}
 
 
-def receipt(rc, stdout, stderr, report, challenger=False):
+def receipt(rc, stdout, stderr, report, timeframe=None):
     trace = TRACE.search(stdout)
     summary = dict(zip(("first_utc", "last_utc", "ticks", "closed_bars", "csv_bars", "bars_fnv64"),
                        trace.groups())) if trace else None
@@ -45,7 +45,7 @@ def receipt(rc, stdout, stderr, report, challenger=False):
             ("report_written", r"report (?:saved|generated|written)"),
         ) if re.search(pattern, console, re.I)
     ]
-    m30 = "primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" in stdout
+    timeframe_started = f"primaryPattern={timeframe} execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" in stdout
     phases = re.findall(r"\[R5-M30\] (before_get_bars|after_get_bars|before_warmup|after_warmup)\b", stdout)
     bars_objects = re.search(r"\[R5-M30\] after_get_bars H4=(True|False) H1=(True|False) M30=(True|False) M1=(True|False)", stdout)
     earliest = re.search(rf"\[R5-M30\] after_warmup H4=({CLOCK}) H1=({CLOCK}) M30=({CLOCK}) M1=({CLOCK})", stdout)
@@ -56,9 +56,9 @@ def receipt(rc, stdout, stderr, report, challenger=False):
         report_ok = isinstance(main.get("endEquity", main.get("endingEquity")), (int, float))
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         pass
-    initialized = m30 if challenger else "[R5-START]" in stdout
+    initialized = timeframe_started if timeframe else "[R5-START]" in stdout
     completed = bool(rc == 0 and report_ok and initialized and (
-        "[V71-CORE-PRESERVATION]" in stdout if challenger else inside and int(trace[3]) > 0 and int(trace[4]) > 0 and trace[6] != "CBF29CE484222325"))
+        "[V71-CORE-PRESERVATION]" in stdout if timeframe else inside and int(trace[3]) > 0 and int(trace[4]) > 0 and trace[6] != "CBF29CE484222325"))
     return {"exit": rc, "status": "PASS" if completed else "FAIL", "initialized": initialized,
             "report_complete": report_ok, "observations": summary, "inside_requested_window": inside,
             "stages": stages, "m30_phases": phases, "fatal": fatal,
@@ -68,10 +68,10 @@ def receipt(rc, stdout, stderr, report, challenger=False):
             "causal_violations": stdout.count("[V73-MTF-CAUSAL-VIOLATION]")}
 
 
-def execute(minimal, challenger, root, evidence):
+def execute(minimal, control, challenger, root, evidence):
     result = {"schema": "V73_R5_NATIVE_ROUTE", "image": IMAGE, "source_sha": os.getenv("GITHUB_SHA"),
               "window_utc": [START.isoformat(), END.isoformat()], "trading_enabled": False,
-              "minimal_algo_sha256": sha(minimal), "challenger_algo_sha256": sha(challenger), "arms": {}}
+              "minimal_algo_sha256": sha(minimal), "control_algo_sha256": sha(control), "challenger_algo_sha256": sha(challenger), "arms": {}}
     try:
         ctid, password, account = (os.getenv(key) for key in ("CTRADER_CTID", "CTRADER_PASSWORD", "CTRADER_ACCOUNT"))
         if not all((ctid, password, account)):
@@ -106,7 +106,7 @@ def execute(minimal, challenger, root, evidence):
         broker_cache = root / "broker-cache"
         broker_cache.mkdir()
 
-        def run(label, algo, cache, mode, immutable=False, full=False):
+        def run(label, algo, cache, mode, immutable=False, timeframe=None):
             work = root / label
             work.mkdir()
             shutil.copyfile(algo, work / "probe.algo")
@@ -116,7 +116,7 @@ def execute(minimal, challenger, root, evidence):
             flags = ["--data-file=/fixture.csv"] if mode == "m1-csv" else []
             if flags:
                 mounts += ["--mount", f"type=bind,src={fixture},dst=/fixture.csv,readonly"]
-            if full:
+            if timeframe:
                 flags += ["--SymbolName=XAUUSD", "--TradingEnabled=false"]
             before = cache_receipt(cache)
             rc, out, err = native([*docker, *mounts, IMAGE, "backtest", "/work/probe.algo", *auth,
@@ -124,7 +124,7 @@ def execute(minimal, challenger, root, evidence):
                                    "--end=14/07/2020 23:59", f"--data-mode={mode}", "--data-dir=/cache",
                                    "--report-json=/work/report.json", "--balance=10000", "--commission=35",
                                    "--spread=1", "--exit-on-stop", *flags], timeout=150)
-            data = receipt(rc, out, err, work / "report.json", challenger=full)
+            data = receipt(rc, out, err, work / "report.json", timeframe=timeframe)
             data.update(mode=mode, cache_before=before, cache_after=cache_receipt(cache))
             if label == "csv_minimal" and not int((data["observations"] or {}).get("csv_bars", 0)):
                 data["status"] = "FAIL"
@@ -150,33 +150,53 @@ def execute(minimal, challenger, root, evidence):
             return 1
         with ThreadPoolExecutor(max_workers=2) as pool:
             replay = pool.submit(run, "broker_replay", minimal, broker_cache, "m1", True)
-            full = pool.submit(run, "challenger_broker", challenger, broker_cache, "m1", True, True)
+            full = pool.submit(run, "challenger_broker", challenger, broker_cache, "m1", True, "M30")
             result["arms"]["broker_replay"] = second = replay.result()
             result["arms"]["challenger_broker"] = target = full.result()
         result["short_window_cache_parity"] = bool(
             second["status"] == "PASS" and first["observations"] == second["observations"]
             and first["cache_after"] == second["cache_before"] == second["cache_after"] == target["cache_after"])
-        if target["status"] == "PASS":
-            return 0 if result["short_window_cache_parity"] else 1
-        if "TIMEFRAME_OBJECT_LOAD_FAILED" not in target["fatal"]:
+        if not result["short_window_cache_parity"]:
             return 1
-        # One controlled change: allow the challenger to populate a copy of
-        # the already verified broker cache. Never mutate the observed cache.
-        writable = root / "challenger-cache"
+        if target["status"] != "PASS" and "TIMEFRAME_OBJECT_LOAD_FAILED" not in target["fatal"]:
+            return 1
+        # Seed both full algos into one writable copy, then seal it for both arms.
+        writable = root / "joint-cache"
         shutil.copytree(broker_cache, writable)
         result["arms"]["challenger_writable"] = seeded = run(
-            "challenger_writable", challenger, writable, "m1", full=True)
+            "challenger_writable", challenger, writable, "m1", timeframe="M30")
         if seeded["status"] != "PASS":
             return 1
-        result["arms"]["challenger_seeded_replay"] = sealed = run(
-            "challenger_seeded_replay", challenger, writable, "m1", True, True)
-        return 0 if sealed["status"] == "PASS" and seeded["cache_after"] == sealed["cache_after"] else 1
+        result["arms"]["control_writable"] = seeded_control = run(
+            "control_writable", control, writable, "m1", timeframe="M15")
+        if seeded_control["status"] != "PASS":
+            return 1
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            control_run = pool.submit(run, "control_sealed", control, writable, "m1", True, "M15")
+            challenger_run = pool.submit(run, "challenger_sealed", challenger, writable, "m1", True, "M30")
+            result["arms"]["control_sealed"] = replay_control = control_run.result()
+            result["arms"]["challenger_sealed"] = replay_challenger = challenger_run.result()
+        result["joint_cache_parity"] = all(
+            arm["status"] == "PASS" and arm["cache_before"] == arm["cache_after"] == seeded_control["cache_after"]
+            for arm in (replay_control, replay_challenger))
+        return 0 if result["joint_cache_parity"] else 1
     finally:
         (evidence / "R5_NATIVE_ROUTE.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
-    minimal, challenger, evidence = map(Path, sys.argv[1:])
+    minimal, control, challenger, evidence = map(Path, sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="hb-r5-") as directory:
-        raise SystemExit(execute(minimal, challenger, Path(directory), evidence))
+        try:
+            result = execute(minimal, control, challenger, Path(directory), evidence)
+        finally:
+            # The broker simulator writes some cache directories as container root.
+            # Restore ownership only within this diagnostic's temporary directory.
+            rc, _, _ = native(["docker", "run", "--rm", "--network", "none",
+                               "--mount", f"type=bind,src={directory},dst=/cleanup",
+                               "--entrypoint", "/bin/chown", IMAGE, "-R",
+                               f"{os.getuid()}:{os.getgid()}", "/cleanup"], timeout=30)
+            if rc != 0:
+                raise SystemExit(rc)
+        raise SystemExit(result)
