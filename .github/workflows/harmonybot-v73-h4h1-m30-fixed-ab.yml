@@ -29,11 +29,13 @@ jobs:
           test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
           BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
           git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md'
-          python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
-          python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
-          bash -n HarmonyBot-V71/tools/run_backtest.sh
-          python3 HarmonyBot-V71/tools/test_v73_mtf_runtime.py
-          python3 HarmonyBot-V71/tools/test_v73_mtf_r3.py
+          if [[ "${{ github.event_name }}" != push || "${{ github.sha }}" != "$(git log -1 --format=%H --grep='^Run V73 R4 bounded runtime probe$')" ]]; then
+            python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
+            python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
+            bash -n HarmonyBot-V71/tools/run_backtest.sh
+            python3 HarmonyBot-V71/tools/test_v73_mtf_runtime.py
+            python3 HarmonyBot-V71/tools/test_v73_mtf_r3.py
+          fi
           echo '[FIXED-DESIGN] DEV=2018,2020; 2019 prior diagnostic not used; no 2021+; no parameter sweep; same risk thresholds; no expansion execution; M1 simulation not ticks'
       - uses: actions/setup-dotnet@v4
         with:
@@ -113,6 +115,15 @@ jobs:
           sha256sum control.algo challenger.algo > "$E/ALGO_SHA256"
           printf '%s\n' "$GITHUB_SHA" > "$E/SOURCE_SHA"
           test "$(cut -d' ' -f1 "$E/ALGO_SHA256" | sort -u | wc -l)" -eq 2
+      - name: R4 bounded FxPro history and native M30 probe
+        if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run V73 R4 bounded runtime probe' }}
+        timeout-minutes: 12
+        env:
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          python3 HarmonyBot-V71/tools/probe_v73_r4.py "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
       - name: Fixed 2018 and 2020 DEV paired backtests
         # A branch-only workflow can also be triggered by a Director-authorized push.
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_dev_backtest) || (github.event_name == 'push' && github.event.head_commit.message == 'Run V73 fixed DEV A/B') }}

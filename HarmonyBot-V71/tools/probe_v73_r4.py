@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Bounded, non-trading FxPro history and cTrader CSV diagnostic."""
+from datetime import datetime, timedelta
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+IMAGE = "ghcr.io/spotware/ctrader-console@sha256:3a02ffe1e29d5db17f7d593c1f84813b1f1779beebe634f0c73cf973f552b75d"
+DATES = ("16/07/2018", "13/07/2020")
+
+
+def native(args, timeout=120):
+    try:
+        run = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout)
+        return run.returncode, run.stdout, run.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", ""
+
+
+def category(output):
+    for label, pattern in (
+        ("authentication", r"password|authentication|unauthori[sz]ed|missing --ctid"),
+        ("syntax", r"unknown (command|argument)|invalid (arguments|date)|usage:"),
+        ("csv", r"csv|data.file"),
+        ("data_unavailable", r"no (data|candles|bars)|not available"),
+    ):
+        if re.search(pattern, output, re.I):
+            return label
+    return "unclassified"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def probe(algo, work, evidence):
+    evidence.mkdir(parents=True, exist_ok=True)
+    result = {"image": IMAGE, "source_sha": os.environ.get("GITHUB_SHA"),
+              "algo_sha256": sha(algo), "symbol": "XAUUSD",
+              "broker": "FxPro", "mode": "m1-csv", "trading_enabled": False,
+              "historical_requests": [], "status": "BLOCKED"}
+    try:
+        keys = ("CTRADER_CTID", "CTRADER_PASSWORD", "CTRADER_ACCOUNT")
+        if not all(os.environ.get(key) for key in keys):
+            result["blocked_at"] = "credentials_unavailable"
+            return 1
+        ctid, password, account = [os.environ[key] for key in keys]
+        secret = work / "password"
+        fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(password)
+        docker = ["docker", "run", "--rm", "--mount", f"type=bind,src={secret},dst=/password,readonly"]
+        auth = [f"--ctid={ctid}", "--pwd-file=/password"]
+        rc, stdout, stderr = native([*docker, IMAGE, "accounts", *auth])
+        result["accounts_exit"] = rc
+        try:
+            accounts = json.loads(stdout)
+            matches = [row for row in accounts if account in (str(row.get("Number")), str(row.get("Id")))]
+        except (ValueError, TypeError, AttributeError):
+            matches = []
+        if rc or len(matches) != 1 or not (
+            str(matches[0].get("Broker", "")).lower() == "fxpro"
+            and matches[0].get("Live") is False and matches[0].get("DepositCurrency") == "USD"
+            and str(matches[0].get("Leverage")) == "500"
+        ):
+            result["blocked_at"] = "fxpro_demo_verification"
+            result["failure_category"] = category(stderr)
+            return 1
+        auth.append(f"--account={matches[0]['Number']}")
+        for day in DATES:
+            rc, stdout, stderr = native([*docker, IMAGE, "candles", *auth, "-q", "--symbol=XAUUSD",
+                                         "--period=m1", f"--from={day} 12:00", f"--to={day} 12:05"])
+            # Export shape and counts only, because the repository is public.
+            lines = stdout.splitlines()
+            try:
+                data = json.loads(stdout)
+                kind = "json_list" if isinstance(data, list) else "json_object"
+                count = len(data) if isinstance(data, list) else None
+            except ValueError:
+                kind, count = "text", None
+            result["historical_requests"].append({
+                "from_utc": f"{day} 12:00", "to_utc": f"{day} 12:05", "exit": rc,
+                "format": kind, "json_list_rows": count, "stdout_lines": len(lines),
+                "failure_category": category(stdout + stderr) if rc else None,
+            })
+
+        source = work / "input"
+        output = work / "output"
+        source.mkdir()
+        output.mkdir()
+        shutil.copyfile(algo, source / "challenger.algo")
+        fixture = source / "synthetic.csv"
+        start = datetime(2020, 7, 13, 11)
+        with fixture.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            for index in range(181):
+                stamp = start + timedelta(minutes=index)
+                writer.writerow([stamp.strftime("%Y.%m.%d"), stamp.strftime("%H:%M"),
+                                 "1901.00", "1901.03", "1900.99", "1901.02", "7"])
+        result["synthetic_csv_sha256"] = sha(fixture)
+        rc, stdout, stderr = native([*docker, "--mount", f"type=bind,src={source},dst=/input,readonly",
+                                     "--mount", f"type=bind,src={output},dst=/output",
+                                     IMAGE, "backtest", "/input/challenger.algo", *auth,
+                                     "--symbol=XAUUSD", "--period=m1", "--start=13/07/2020 12:00",
+                                     "--end=13/07/2020 12:05", "--data-mode=m1-csv",
+                                     "--data-file=/input/synthetic.csv", "--report-json=/output/report.json",
+                                     "--balance=10000", "--commission=35", "--spread=1",
+                                     "--SymbolName=XAUUSD", "--TradingEnabled=false", "--exit-on-stop"],
+                                    timeout=180)
+        result["native_exit"] = rc
+        result["report_present"] = (output / "report.json").is_file()
+        result["m30_start_marker"] = "primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" in stdout
+        result["native_failure_category"] = category(stdout + stderr) if rc else None
+        # Capture only fixed fields, never broker output or client identifiers.
+        result["bar_counts"] = [list(map(int, match)) for match in
+                                re.findall(r"H4=(\d+) H1=(\d+) M30=(\d+) M1=(\d+)", stdout)]
+        result["fatal_types"] = [code for code in ("SYMBOL_NOT_FOUND", "TIMEFRAME_OBJECT_LOAD_FAILED",
+                                                    "DST_TIMEZONE_UNAVAILABLE")
+                                 if f"[V51-FATAL] {code}" in stdout]
+        result["warmup_errors"] = stdout.count("[V51-WARMUP-ERROR]")
+        result["observed_bot_clock"] = [
+            [stamp, marker] for stamp, marker in
+            re.findall(r"(?m)^(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}(?:\.\d+)?) [^\n]*?"
+                       r"\[(V51-START|V71-CORE-PRESERVATION)\]", stdout)
+        ]
+        if rc == 0 and result["m30_start_marker"] and result["report_present"]:
+            result["status"] = "PASS"
+            return 0
+        result["status"] = "FAIL"
+        return 1
+    finally:
+        (evidence / "R4_NATIVE_PROBE.json").write_text(json.dumps(result, indent=2))
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    algo, evidence = map(Path, sys.argv[1:])
+    with tempfile.TemporaryDirectory(prefix="hb-r4-") as directory:
+        raise SystemExit(probe(algo, Path(directory), evidence))
