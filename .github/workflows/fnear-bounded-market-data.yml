@@ -1,0 +1,26 @@
+name: FNEAR one bounded candles receipt
+on:
+  push:
+    branches: [research/fnear-bounded-market-data]
+permissions:
+  contents: read
+jobs:
+  candles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture one bounded FxPro Demo XAUUSD M1 response
+        env:
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: |
+          python3 HarmonyBot-V74/r18/fnear_bounded_candles.py "$RUNNER_TEMP/fnear-custody"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fnear-bounded-candles-encrypted
+          path: ${{ runner.temp }}/fnear-custody/
+          if-no-files-found: error
+          retention-days: 90
