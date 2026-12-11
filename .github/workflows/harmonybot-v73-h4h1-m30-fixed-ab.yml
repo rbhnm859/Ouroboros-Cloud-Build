@@ -169,10 +169,11 @@ jobs:
           CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
         run: |
           python3 HarmonyBot-V71/tools/probe_v73_r4.py "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
-      - name: R5 one-day native route diagnostic
+      - name: R5 bounded native route diagnostic
         if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run V73 R5 native route diagnostic' }}
         timeout-minutes: 8
         env:
+          V73_R5_BROKER_ONLY: "true"
           CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
           CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
           CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}

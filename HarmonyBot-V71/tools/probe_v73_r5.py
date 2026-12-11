@@ -15,9 +15,9 @@ import tempfile
 from probe_v73_r4 import IMAGE, native, sha
 
 START = datetime(2020, 7, 13)
-END = START + timedelta(days=1)
+END = START + timedelta(days=2) - timedelta(seconds=1)
 CLOCK = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
-TRACE = re.compile(rf"\[R5-END\] first=({CLOCK}) last=({CLOCK}) ticks=(\d+) bars=(\d+) csv=(\d+) sha=([A-F0-9]{{64}})")
+TRACE = re.compile(rf"\[R5-END\] first=({CLOCK}) last=({CLOCK}) ticks=(\d+) bars=(\d+) csv=(\d+) fnv=([A-F0-9]{{16}})")
 
 
 def cache_receipt(directory):
@@ -28,7 +28,7 @@ def cache_receipt(directory):
 
 def receipt(rc, stdout, stderr, report, challenger=False):
     trace = TRACE.search(stdout)
-    summary = dict(zip(("first_utc", "last_utc", "ticks", "closed_bars", "csv_bars", "bars_sha256"),
+    summary = dict(zip(("first_utc", "last_utc", "ticks", "closed_bars", "csv_bars", "bars_fnv64"),
                        trace.groups())) if trace else None
     inside = bool(trace and START <= datetime.fromisoformat(trace[1]) <= datetime.fromisoformat(trace[2]) <= END)
     # Check actual auth and parser phrases without disclosing broker output.
@@ -55,10 +55,11 @@ def receipt(rc, stdout, stderr, report, challenger=False):
         pass
     initialized = m30 if challenger else "[R5-START]" in stdout
     completed = bool(rc == 0 and report_ok and initialized and (
-        "[V71-CORE-PRESERVATION]" in stdout if challenger else inside and int(trace[3]) > 0 and int(trace[4]) > 0))
+        "[V71-CORE-PRESERVATION]" in stdout if challenger else inside and int(trace[3]) > 0 and int(trace[4]) > 0 and trace[6] != "CBF29CE484222325"))
     return {"exit": rc, "status": "PASS" if completed else "FAIL", "initialized": initialized,
             "report_complete": report_ok, "observations": summary, "inside_requested_window": inside,
             "stages": stages, "m30_phases": phases,
+            "algo_crash_types": sorted(set(re.findall(r"(?i)crashed in (?:onbar|ontick|onstart|onstop) with ([A-Za-z]+Exception)", stdout))),
             "causal_violations": stdout.count("[V73-MTF-CAUSAL-VIOLATION]")}
 
 
@@ -92,7 +93,7 @@ def execute(minimal, challenger, root, evidence):
         fixture = root / "synthetic.csv"
         with fixture.open("w", newline="") as file:
             writer = csv.writer(file)
-            for minute in range(-60, 1441):
+            for minute in range(-60, 2881):
                 stamp = START + timedelta(minutes=minute)
                 writer.writerow([stamp.strftime("%Y.%m.%d"), stamp.strftime("%H:%M"),
                                  "1901.00", "1901.03", "1900.99", "1901.02", "7"])
@@ -114,8 +115,8 @@ def execute(minimal, challenger, root, evidence):
                 flags += ["--SymbolName=XAUUSD", "--TradingEnabled=false"]
             before = cache_receipt(cache)
             rc, out, err = native([*docker, *mounts, IMAGE, "backtest", "/work/probe.algo", *auth,
-                                   "--symbol=XAUUSD", "--period=m1", "--start=13/07/2020",
-                                   "--end=14/07/2020", f"--data-mode={mode}", "--data-dir=/cache",
+                                   "--symbol=XAUUSD", "--period=m1", "--start=13/07/2020 00:00",
+                                   "--end=14/07/2020 23:59", f"--data-mode={mode}", "--data-dir=/cache",
                                    "--report-json=/work/report.json", "--balance=10000", "--commission=35",
                                    "--spread=1", "--exit-on-stop", *flags], timeout=150)
             data = receipt(rc, out, err, work / "report.json", challenger=full)
@@ -125,13 +126,17 @@ def execute(minimal, challenger, root, evidence):
             print(json.dumps({"arm": label, **data}), flush=True)
             return data
 
-        csv_cache = root / "csv-cache"
-        csv_cache.mkdir()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            broker = pool.submit(run, "broker_minimal", minimal, broker_cache, "m1")
-            csv_run = pool.submit(run, "csv_minimal", minimal, csv_cache, "m1-csv")
-            result["arms"]["broker_minimal"] = first = broker.result()
-            result["arms"]["csv_minimal"] = csv_run.result()
+        if os.getenv("V73_R5_BROKER_ONLY") == "true":
+            result["arms"]["broker_minimal"] = first = run("broker_minimal", minimal, broker_cache, "m1")
+            result["csv_comparison"] = "Retained earlier matched R5 diagnostic"
+        else:
+            csv_cache = root / "csv-cache"
+            csv_cache.mkdir()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                broker = pool.submit(run, "broker_minimal", minimal, broker_cache, "m1")
+                csv_run = pool.submit(run, "csv_minimal", minimal, csv_cache, "m1-csv")
+                result["arms"]["broker_minimal"] = first = broker.result()
+                result["arms"]["csv_minimal"] = csv_run.result()
         if first["status"] != "PASS":
             result["blocked_at"] = "minimal_broker_unproven"
             return 1
