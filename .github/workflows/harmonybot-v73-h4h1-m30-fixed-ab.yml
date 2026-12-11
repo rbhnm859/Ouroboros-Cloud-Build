@@ -55,7 +55,11 @@ jobs:
           # Temporary worktree, not a change to the protected source in the committed branch.
           git worktree add --detach "$RUNNER_TEMP/v73-mtf-challenger" HEAD
           cd "$RUNNER_TEMP/v73-mtf-challenger"
+          if [[ "$(git log -1 --format=%s)" == 'Run V73 R4 bounded runtime probe' ]]; then
+            export V73_R4_DIAGNOSTICS=1
+          fi
           python3 - <<'PY'
+          import os
           from pathlib import Path
           root=Path('HarmonyBot-V71/src/Architecture')
           core=root/'HarmonyBotV71.ProtectedCore.cs'
@@ -93,6 +97,36 @@ jobs:
           # A failed broker cancellation must leave the basket active for retry.
           s=replace(s,'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId))\n                {\n                    basket.State = reason',
                     'if (!OwnPositions().Any(p => LabelBasketId(p.Label) == basket.BasketId) &&\n                    !OwnPendingOrders().Any(o => LabelBasketId(o.Label) == basket.BasketId))\n                {\n                    basket.State = reason')
+          if os.environ.get('V73_R4_DIAGNOSTICS') == '1':
+              s=replace(s,'        protected override void OnStop()','''        private DateTime _r4LastTick;
+                  private int _r4TickCount;
+                  private int _r4CsvBars;
+                  private int _r4OtherBars;
+                  protected override void OnStop()''')
+              s=replace(s,'            V72HcogFinalizeAndPrint();','''            Print("[V73-R4-END] lastTick={0:yyyy-MM-ddTHH:mm:ss} ticks={1} csvBars={2} otherBars={3}",
+                          _r4LastTick, _r4TickCount, _r4CsvBars, _r4OtherBars);
+                      V72HcogFinalizeAndPrint();''')
+              s=replace(s,'        protected override void OnTick()\n        {','''        protected override void OnTick()
+                  {
+                      _r4LastTick = Server.Time;
+                      _r4TickCount++;''')
+              s=replace(s,'        protected override void OnBar()\n        {','''        protected override void OnBar()
+                  {
+                      if (_m1Bars != null && _m1Bars.Count >= 2)
+                      {
+                          if (Math.Abs(_m1Bars.OpenPrices.Last(1) - 1901.00) < 0.000001 &&
+                              Math.Abs(_m1Bars.ClosePrices.Last(1) - 1901.02) < 0.000001)
+                              _r4CsvBars++;
+                          else
+                              _r4OtherBars++;
+                      }''')
+              s=replace(s,'            if (!BarsReady())\n                Print("[V51-WARMUP-PENDING]', '''            Print("[V73-R4-WARMUP] H4={0:yyyy-MM-ddTHH:mm:ss} H1={1:yyyy-MM-ddTHH:mm:ss} M30={2:yyyy-MM-ddTHH:mm:ss} M1={3:yyyy-MM-ddTHH:mm:ss}",
+                          _h4Bars.Count == 0 ? DateTime.MinValue : _h4Bars.OpenTimes[0],
+                          _h1Bars.Count == 0 ? DateTime.MinValue : _h1Bars.OpenTimes[0],
+                          _m15Bars.Count == 0 ? DateTime.MinValue : _m15Bars.OpenTimes[0],
+                          _m1Bars.Count == 0 ? DateTime.MinValue : _m1Bars.OpenTimes[0]);
+                      if (!BarsReady())
+                          Print("[V51-WARMUP-PENDING]''')
           core.write_text(s,encoding='utf-8')
           s=ctx.read_text(encoding='utf-8-sig')
           # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.

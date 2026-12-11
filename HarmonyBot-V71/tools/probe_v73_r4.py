@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 IMAGE = "ghcr.io/spotware/ctrader-console@sha256:3a02ffe1e29d5db17f7d593c1f84813b1f1779beebe634f0c73cf973f552b75d"
-DATES = ("16/07/2018", "13/07/2020")
+DATES = (("2018-07-16", "2018-07-17"), ("2020-07-13", "2020-07-14"))
 
 
 def native(args, timeout=120):
@@ -25,8 +25,9 @@ def native(args, timeout=120):
 
 
 def category(output):
+    output = "\n".join(line for line in output.splitlines() if not line.startswith(("dotnet ", "Usage:")))
     for label, pattern in (
-        ("authentication", r"password|authentication|unauthori[sz]ed|missing --ctid"),
+        ("authentication", r"(?:wrong|invalid|missing) (?:--)?(?:password|ctid)|authentication|unauthori[sz]ed"),
         ("syntax", r"unknown (command|argument)|invalid (arguments|date)|usage:"),
         ("csv", r"csv|data.file"),
         ("data_unavailable", r"no (data|candles|bars)|not available"),
@@ -74,9 +75,9 @@ def probe(algo, work, evidence):
             result["failure_category"] = category(stderr)
             return 1
         auth.append(f"--account={matches[0]['Number']}")
-        for day in DATES:
+        for start_day, end_day in DATES:
             rc, stdout, stderr = native([*docker, IMAGE, "candles", *auth, "-q", "--symbol=XAUUSD",
-                                         "--period=m1", f"--from={day} 12:00", f"--to={day} 12:05"])
+                                         "--period=m1", f"--from={start_day}", f"--to={end_day}"])
             # Export shape and counts only, because the repository is public.
             lines = stdout.splitlines()
             try:
@@ -86,7 +87,7 @@ def probe(algo, work, evidence):
             except ValueError:
                 kind, count = "text", None
             result["historical_requests"].append({
-                "from_utc": f"{day} 12:00", "to_utc": f"{day} 12:05", "exit": rc,
+                "from_utc": f"{start_day}T00:00:00Z", "to_utc": f"{end_day}T00:00:00Z", "exit": rc,
                 "format": kind, "json_list_rows": count, "stdout_lines": len(lines),
                 "failure_category": category(stdout + stderr) if rc else None,
             })
@@ -130,7 +131,16 @@ def probe(algo, work, evidence):
             re.findall(r"(?m)^(\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}(?:\.\d+)?) [^\n]*?"
                        r"\[(V51-START|V71-CORE-PRESERVATION)\]", stdout)
         ]
-        if rc == 0 and result["m30_start_marker"] and result["report_present"]:
+        stamp_pattern = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+        end = re.search(rf"\[V73-R4-END\] lastTick=({stamp_pattern}) ticks=(\d+) csvBars=(\d+) otherBars=(\d+)", stdout)
+        warmup = re.search(rf"\[V73-R4-WARMUP\] H4=({stamp_pattern}) H1=({stamp_pattern}) M30=({stamp_pattern}) M1=({stamp_pattern})", stdout)
+        result["endpoint_trace"] = dict(zip(("last_tick_utc", "tick_count", "csv_bars", "other_bars"), end.groups())) if end else None
+        result["oldest_warmup_utc"] = dict(zip(("H4", "H1", "M30", "M1"), warmup.groups())) if warmup else None
+        result["csv_sentinel_observed"] = bool(end and int(end[3]) > 0)
+        result["warmup_predates_fixture"] = bool(warmup and any(
+            "0001-01-01T00:00:00" < opening < start.isoformat() for opening in warmup.groups()
+        ))
+        if rc == 0 and result["m30_start_marker"] and result["report_present"] and result["csv_sentinel_observed"]:
             result["status"] = "PASS"
             return 0
         result["status"] = "FAIL"
