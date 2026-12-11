@@ -28,8 +28,8 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF_NAME" = research/v73-h4h1-m30-fixed-ab-20261211
           BASE=78443e99b6d017ae68ffd537319e2fa4c6d4d589
-          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md'
-          if [[ "${{ github.event_name }}" != push || "$(git log -1 --format=%s)" != "Run V73 R5 native route diagnostic" ]]; then
+          git diff --exit-code "$BASE" HEAD -- HarmonyBot-V71/src HarmonyBot-V71/HarmonyBotV71.csproj HarmonyBot-V73 ':(exclude)HarmonyBot-V73/docs/V73_R2_ENGINEERING_AUDIT.md' ':(exclude)HarmonyBot-V73/docs/V73_R3_EXECUTION_CONTRACT.md' ':(exclude)HarmonyBot-V73/docs/V73_R6_REPLAY_CONTRACT.md'
+          if [[ "${{ github.event_name }}" != push || "$(git log -1 --format=%s)" != "Run V73 R5 native route diagnostic" && "$(git log -1 --format=%s)" != "Run V73 R6 observation diagnostic" ]]; then
             python3 HarmonyBot-V71/tools/static_contract_audit.py HarmonyBot-V71/src/HarmonyBotV71.cs
             python3 HarmonyBot-V71/tools/verify_frozen_harmonic_engine.py HarmonyBot-V71/src/HarmonyBotV71.cs
             bash -n HarmonyBot-V71/tools/run_backtest.sh
@@ -48,17 +48,21 @@ jobs:
           ROOT="$GITHUB_WORKSPACE/HarmonyBot-V71"
           E="$RUNNER_TEMP/v73-mtf-evidence"
           A="$RUNNER_TEMP/v73-mtf-algos"
-          dotnet restore "$ROOT/HarmonyBotV71.csproj"
-          dotnet build "$ROOT/HarmonyBotV71.csproj" -c Release --no-restore --nologo
-          test "$(find "$ROOT/bin/Release" -type f -name '*.algo' | wc -l)" -eq 1
-          cp "$(find "$ROOT/bin/Release" -type f -name '*.algo' | head -1)" "$A/control.algo"
+          CONTROL="$RUNNER_TEMP/v73-control"
+          mkdir -p "$CONTROL"
+          cp "$ROOT/HarmonyBotV71.csproj" "$CONTROL/"
+          cp -r "$ROOT/src" "$CONTROL/src"
+          python3 "$ROOT/tools/install_v73_r6_observer.py" "$CONTROL"
+          dotnet build "$CONTROL/HarmonyBotV71.csproj" -c Release --nologo
+          test "$(find "$CONTROL/bin/Release" -type f -name '*.algo' | wc -l)" -eq 1
+          cp "$(find "$CONTROL/bin/Release" -type f -name '*.algo' | head -1)" "$A/control.algo"
           # Temporary worktree, not a change to the protected source in the committed branch.
           git worktree add --detach "$RUNNER_TEMP/v73-mtf-challenger" HEAD
           cd "$RUNNER_TEMP/v73-mtf-challenger"
           if [[ "$(git log -1 --format=%s)" == 'Run V73 R4 bounded runtime probe' ]]; then
             export V73_R4_DIAGNOSTICS=1
           fi
-          if [[ "$(git log -1 --format=%s)" == 'Run V73 R5 native route diagnostic' ]]; then
+          if [[ "$(git log -1 --format=%s)" == 'Run V73 R5 native route diagnostic' || "$(git log -1 --format=%s)" == 'Run V73 R6 observation diagnostic' ]]; then
             export V73_R5_DIAGNOSTICS=1
           fi
           python3 - <<'PY'
@@ -155,6 +159,7 @@ jobs:
           s=replace(s,'r.Efficiency = EfficiencyRatio(_m15Bars.ClosePrices, m15, 20);','r.Efficiency = EfficiencyRatio(_h1Bars.ClosePrices, h1, 20);')
           ctx.write_text(s,encoding='utf-8')
           PY
+          python3 "$ROOT/tools/install_v73_r6_observer.py" HarmonyBot-V71
           test "$(git diff --name-only | wc -l)" -eq 2
           git diff --check
           git diff -- HarmonyBot-V71/src/Architecture/HarmonyBotV71.ProtectedCore.cs HarmonyBot-V71/src/Architecture/HarmonyBotV71.Context.cs > "$E/CHALLENGER.patch"
@@ -177,7 +182,7 @@ jobs:
         run: |
           python3 HarmonyBot-V71/tools/probe_v73_r4.py "$RUNNER_TEMP/v73-mtf-algos/challenger.algo" "$RUNNER_TEMP/v73-mtf-evidence"
       - name: R5 bounded native route diagnostic
-        if: ${{ github.event_name == 'push' && github.event.head_commit.message == 'Run V73 R5 native route diagnostic' }}
+        if: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'Run V73 R5 native route diagnostic' || github.event.head_commit.message == 'Run V73 R6 observation diagnostic') }}
         timeout-minutes: 8
         env:
           V73_R5_BROKER_ONLY: "true"

@@ -50,6 +50,18 @@ def receipt(rc, stdout, stderr, report, timeframe=None):
     bars_objects = re.search(r"\[R5-M30\] after_get_bars H4=(True|False) H1=(True|False) M30=(True|False) M1=(True|False)", stdout)
     earliest = re.search(rf"\[R5-M30\] after_warmup H4=({CLOCK}) H1=({CLOCK}) M30=({CLOCK}) M1=({CLOCK})", stdout)
     fatal = sorted(set(re.findall(r"\[V51-FATAL\] (TIMEFRAME_OBJECT_LOAD_FAILED|SYMBOL_NOT_FOUND|DST_TIMEZONE_UNAVAILABLE)", stdout)))
+    loaded = {tf: {"first_utc": first, "last_utc": last, "count": int(count)}
+              for tf, first, last, count in re.findall(
+                  rf"\[R6-LOADED\] tf=(H4|H1|SIGNAL|M1) first=({CLOCK}) last=({CLOCK}) count=(\d+)", stdout)}
+    consumed = {tf: {"count": int(count), "last_utc": last, "fnv64": value}
+                for tf, count, last, value in re.findall(
+                    rf"\[R6-CONSUMED\] tf=(H4|H1|SIGNAL|M1) count=(\d+) last=({CLOCK}) fnv=([A-F0-9]{{16}})", stdout)}
+    callbacks = re.search(rf"\[R6-CALLBACKS\] first=({CLOCK}) last=({CLOCK}) ticks=(\d+)", stdout)
+    callback_window = bool(callbacks and START <= datetime.fromisoformat(callbacks[1])
+                           <= datetime.fromisoformat(callbacks[2]) <= END and int(callbacks[3]) > 0)
+    observed_year = bool(len(loaded) == len(consumed) == 4 and all(
+        value["first_utc"].startswith("2020-") and value["last_utc"] <= END.isoformat()
+        for value in loaded.values()))
     report_ok = False
     try:
         main = json.loads(report.read_text(encoding="utf-8-sig"))["main"]
@@ -59,8 +71,12 @@ def receipt(rc, stdout, stderr, report, timeframe=None):
     initialized = timeframe_started if timeframe else "[R5-START]" in stdout
     completed = bool(rc == 0 and report_ok and initialized and (
         "[V71-CORE-PRESERVATION]" in stdout if timeframe else inside and int(trace[3]) > 0 and int(trace[4]) > 0 and trace[6] != "CBF29CE484222325"))
+    if timeframe:
+        completed = completed and callback_window and observed_year
     return {"exit": rc, "status": "PASS" if completed else "FAIL", "initialized": initialized,
-            "report_complete": report_ok, "observations": summary, "inside_requested_window": inside,
+            "report_complete": report_ok, "observations": summary,
+            "loaded": loaded, "consumed": consumed, "observed_year": observed_year,
+            "callbacks": list(callbacks.groups()) if callbacks else None, "inside_requested_window": inside,
             "stages": stages, "m30_phases": phases, "fatal": fatal,
             "bars_objects": dict(zip(("H4", "H1", "M30", "M1"), (value == "True" for value in bars_objects.groups()))) if bars_objects else None,
             "earliest_warmup_utc": dict(zip(("H4", "H1", "M30", "M1"), earliest.groups())) if earliest else None,
@@ -179,7 +195,11 @@ def execute(minimal, control, challenger, root, evidence):
         result["joint_cache_parity"] = all(
             arm["status"] == "PASS" and arm["cache_before"] == arm["cache_after"] == seeded_control["cache_after"]
             for arm in (replay_control, replay_challenger))
-        return 0 if result["joint_cache_parity"] else 1
+        result["shared_timeframe_parity"] = all(
+            replay_control["consumed"].get(tf) == replay_challenger["consumed"].get(tf)
+            and replay_control["consumed"].get(tf, {}).get("count", 0) > 0
+            for tf in ("H4", "H1", "M1"))
+        return 0 if result["joint_cache_parity"] and result["shared_timeframe_parity"] else 1
     finally:
         (evidence / "R5_NATIVE_ROUTE.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result), flush=True)

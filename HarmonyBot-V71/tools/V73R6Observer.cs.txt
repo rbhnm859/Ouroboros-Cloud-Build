@@ -1,0 +1,102 @@
+using System;
+using System.Collections.Generic;
+using cAlgo.API;
+
+namespace cAlgo.Robots
+{
+    public partial class HarmonyBotV71
+    {
+        private DateTime _r6FirstTick;
+        private DateTime _r6LastTick;
+        private long _r6Ticks;
+        private readonly Dictionary<string, DateTime> _r6LastBars = new Dictionary<string, DateTime>();
+        private readonly Dictionary<string, ulong> _r6Hashes = new Dictionary<string, ulong>();
+        private readonly Dictionary<string, long> _r6Counts = new Dictionary<string, long>();
+
+        private void R6ObserveTick()
+        {
+            if (_r6Ticks == 0) _r6FirstTick = Server.Time;
+            _r6LastTick = Server.Time;
+            _r6Ticks++;
+        }
+
+        private void R6ObserveBars()
+        {
+            R6Observe("H4", _h4Bars);
+            R6Observe("H1", _h1Bars);
+            R6Observe("SIGNAL", _m15Bars);
+            R6Observe("M1", _m1Bars);
+        }
+
+        private void R6Observe(string name, Bars bars)
+        {
+            if (bars == null || bars.Count < 2) return;
+            DateTime last;
+            bool seen = _r6LastBars.TryGetValue(name, out last);
+            if (!seen)
+            {
+                Print("[R6-LOADED] tf={0} first={1:yyyy-MM-ddTHH:mm:ss} last={2:yyyy-MM-ddTHH:mm:ss} count={3}",
+                    name, bars.OpenTimes[0], bars.OpenTimes[bars.Count - 1], bars.Count);
+                _r6Hashes[name] = 14695981039346656037UL;
+                _r6Counts[name] = 0;
+                last = DateTime.MinValue;
+            }
+            // First observation hashes all available closed history. Subsequent
+            // callbacks include every newly closed bar, including event gaps.
+            for (int index = bars.Count - 2; index >= 0; index--)
+            {
+                if (bars.OpenTimes[index] <= last)
+                {
+                    R6Append(name, bars, index + 1);
+                    _r6LastBars[name] = bars.OpenTimes[bars.Count - 2];
+                    return;
+                }
+            }
+            R6Append(name, bars, 0);
+            _r6LastBars[name] = bars.OpenTimes[bars.Count - 2];
+        }
+
+        private void R6Append(string name, Bars bars, int start)
+        {
+            for (int index = start; index < bars.Count - 1; index++)
+            {
+                R6Hash(name, bars.OpenTimes[index].Ticks);
+                R6Hash(name, BitConverter.DoubleToInt64Bits(bars.OpenPrices[index]));
+                R6Hash(name, BitConverter.DoubleToInt64Bits(bars.HighPrices[index]));
+                R6Hash(name, BitConverter.DoubleToInt64Bits(bars.LowPrices[index]));
+                R6Hash(name, BitConverter.DoubleToInt64Bits(bars.ClosePrices[index]));
+                R6Hash(name, BitConverter.DoubleToInt64Bits(bars.TickVolumes[index]));
+                _r6Counts[name]++;
+            }
+        }
+
+        private void R6Hash(string name, long value)
+        {
+            unchecked
+            {
+                ulong hash = _r6Hashes[name];
+                ulong bits = (ulong)value;
+                for (int index = 0; index < 8; index++)
+                {
+                    hash ^= bits & 255;
+                    hash *= 1099511628211UL;
+                    bits >>= 8;
+                }
+                _r6Hashes[name] = hash;
+            }
+        }
+
+        private void R6Summarize()
+        {
+            R6ObserveBars();
+            Print("[R6-CALLBACKS] first={0:yyyy-MM-ddTHH:mm:ss} last={1:yyyy-MM-ddTHH:mm:ss} ticks={2}",
+                _r6FirstTick, _r6LastTick, _r6Ticks);
+            foreach (string name in new[] { "H4", "H1", "SIGNAL", "M1" })
+            {
+                if (!_r6Counts.ContainsKey(name)) continue;
+                Print("[R6-CONSUMED] tf={0} count={1} last={2:yyyy-MM-ddTHH:mm:ss} fnv={3:X16}",
+                    name, _r6Counts[name], _r6LastBars[name], _r6Hashes[name]);
+            }
+        }
+    }
+}
