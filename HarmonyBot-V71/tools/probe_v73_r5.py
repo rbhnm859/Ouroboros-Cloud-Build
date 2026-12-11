@@ -47,6 +47,9 @@ def receipt(rc, stdout, stderr, report, challenger=False):
     ]
     m30 = "primaryPattern=M30 execution=M1 macro=H4 intermediate=H1 allCompletedBars=true" in stdout
     phases = re.findall(r"\[R5-M30\] (before_get_bars|after_get_bars|before_warmup|after_warmup)\b", stdout)
+    bars_objects = re.search(r"\[R5-M30\] after_get_bars H4=(True|False) H1=(True|False) M30=(True|False) M1=(True|False)", stdout)
+    earliest = re.search(rf"\[R5-M30\] after_warmup H4=({CLOCK}) H1=({CLOCK}) M30=({CLOCK}) M1=({CLOCK})", stdout)
+    fatal = sorted(set(re.findall(r"\[V51-FATAL\] (TIMEFRAME_OBJECT_LOAD_FAILED|SYMBOL_NOT_FOUND|DST_TIMEZONE_UNAVAILABLE)", stdout)))
     report_ok = False
     try:
         main = json.loads(report.read_text(encoding="utf-8-sig"))["main"]
@@ -58,7 +61,9 @@ def receipt(rc, stdout, stderr, report, challenger=False):
         "[V71-CORE-PRESERVATION]" in stdout if challenger else inside and int(trace[3]) > 0 and int(trace[4]) > 0 and trace[6] != "CBF29CE484222325"))
     return {"exit": rc, "status": "PASS" if completed else "FAIL", "initialized": initialized,
             "report_complete": report_ok, "observations": summary, "inside_requested_window": inside,
-            "stages": stages, "m30_phases": phases,
+            "stages": stages, "m30_phases": phases, "fatal": fatal,
+            "bars_objects": dict(zip(("H4", "H1", "M30", "M1"), (value == "True" for value in bars_objects.groups()))) if bars_objects else None,
+            "earliest_warmup_utc": dict(zip(("H4", "H1", "M30", "M1"), earliest.groups())) if earliest else None,
             "algo_crash_types": sorted(set(re.findall(r"(?i)crashed in (?:onbar|ontick|onstart|onstop) with ([A-Za-z]+Exception)", stdout))),
             "causal_violations": stdout.count("[V73-MTF-CAUSAL-VIOLATION]")}
 
@@ -151,7 +156,21 @@ def execute(minimal, challenger, root, evidence):
         result["short_window_cache_parity"] = bool(
             second["status"] == "PASS" and first["observations"] == second["observations"]
             and first["cache_after"] == second["cache_before"] == second["cache_after"] == target["cache_after"])
-        return 0 if result["short_window_cache_parity"] and target["status"] == "PASS" else 1
+        if target["status"] == "PASS":
+            return 0 if result["short_window_cache_parity"] else 1
+        if "TIMEFRAME_OBJECT_LOAD_FAILED" not in target["fatal"]:
+            return 1
+        # One controlled change: allow the challenger to populate a copy of
+        # the already verified broker cache. Never mutate the observed cache.
+        writable = root / "challenger-cache"
+        shutil.copytree(broker_cache, writable)
+        result["arms"]["challenger_writable"] = seeded = run(
+            "challenger_writable", challenger, writable, "m1", full=True)
+        if seeded["status"] != "PASS":
+            return 1
+        result["arms"]["challenger_seeded_replay"] = sealed = run(
+            "challenger_seeded_replay", challenger, writable, "m1", True, True)
+        return 0 if sealed["status"] == "PASS" and seeded["cache_after"] == sealed["cache_after"] else 1
     finally:
         (evidence / "R5_NATIVE_ROUTE.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result), flush=True)

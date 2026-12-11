@@ -138,6 +138,13 @@ jobs:
                   ('if (!BarsReady())\n', 'after_warmup'),
               ):
                   s=replace(s, '            '+needle, '            Print("[R5-M30] '+phase+'");\n            '+needle)
+              s=replace(s, '            Print("[R5-M30] after_get_bars");', '''            Print("[R5-M30] after_get_bars H4={0} H1={1} M30={2} M1={3}",
+                          _h4Bars != null, _h1Bars != null, _m15Bars != null, _m1Bars != null);''')
+              s=replace(s, '            Print("[R5-M30] after_warmup");', '''            Print("[R5-M30] after_warmup H4={0:yyyy-MM-ddTHH:mm:ss} H1={1:yyyy-MM-ddTHH:mm:ss} M30={2:yyyy-MM-ddTHH:mm:ss} M1={3:yyyy-MM-ddTHH:mm:ss}",
+                          _h4Bars.Count == 0 ? DateTime.MinValue : _h4Bars.OpenTimes[0],
+                          _h1Bars.Count == 0 ? DateTime.MinValue : _h1Bars.OpenTimes[0],
+                          _m15Bars.Count == 0 ? DateTime.MinValue : _m15Bars.OpenTimes[0],
+                          _m1Bars.Count == 0 ? DateTime.MinValue : _m1Bars.OpenTimes[0]);''')
           core.write_text(s,encoding='utf-8')
           s=ctx.read_text(encoding='utf-8-sig')
           # Signal ATR stays on actual M30; only regime volatility/efficiency moves to H1.
