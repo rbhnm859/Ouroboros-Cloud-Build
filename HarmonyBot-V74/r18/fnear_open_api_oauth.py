@@ -4,7 +4,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
-from getpass import getpass
+from http.cookies import CookieError, SimpleCookie
 from hmac import compare_digest
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,16 +13,23 @@ import os
 from pathlib import Path
 from secrets import randbelow, token_urlsafe
 import sys
+import subprocess
+import shutil
+import re
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep, time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
 import fnear_open_api_sample as market
+from fnear_credential_vault import VaultError, check_private_dir, default_unix_root, hidden_input, portable_protector
 
 HOST = "127.0.0.1"
 PORT = 17643
 CALLBACK = "/harmonybot/oauth/callback"
+START_PATH = "/harmonybot/oauth/start"
+RESULT_PATH = "/harmonybot/oauth/complete"
+SESSION_COOKIE = "harmonybot_oauth_session"
 REDIRECT = f"http://{HOST}:{PORT}{CALLBACK}"
 AUTHORIZE = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
 TOKEN_HOST = "openapi.ctrader.com"
@@ -68,34 +75,83 @@ def dpapi(data, decrypt=False):
 
 
 class Vault:
-    def __init__(self, root, protect=dpapi):
+    def __init__(self, root, protect=dpapi, *, portable=False):
         self.root = root
-        self.path = root / "oauth.dpapi"
+        self.path = root / ("oauth.aesgcm" if portable else "oauth.dpapi")
         self.protect = protect
+        self.portable = portable
 
     def load(self):
         require(self.path.is_file(), "OAUTH_VAULT_EMPTY")
-        return json.loads(self.protect(self.path.read_bytes(), decrypt=True))
+        return json.loads(self.protect(self.read_ciphertext(self.path), decrypt=True))
 
     def save(self, values):
         encrypted = self.protect(json.dumps(values, separators=(",", ":")).encode())
+        self.write_record(self.path, encrypted)
+
+    @staticmethod
+    def write_record(path, encrypted, *, replace=True):
         temporary = None
         try:
-            with NamedTemporaryFile(dir=self.root, prefix=".oauth-", delete=False) as handle:
+            with NamedTemporaryFile(dir=path.parent, prefix=".oauth-", delete=False) as handle:
                 temporary = Path(handle.name)
                 handle.write(encrypted)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            if replace:
+                os.replace(temporary, path)
+            else:
+                os.link(temporary, path)
+            if os.name != "nt":
+                parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    def read_ciphertext(self, path):
+        with path.open("rb") as record:
+            encrypted = record.read(96 * 1024 + 1)
+        require(len(encrypted) <= 96 * 1024, "VAULT_RECORD_TOO_LARGE")
+        return encrypted
+
+    def backup(self, destination):
+        require_outside_git(destination.parent)
+        require(self.portable and destination.parent.is_dir() and not destination.exists(),
+                "BACKUP_DESTINATION_INVALID")
+        encrypted = self.read_ciphertext(self.path)
+        json.loads(self.protect(encrypted, decrypt=True))
+        self.write_record(destination, encrypted, replace=False)
+
+    def restore(self, source):
+        require(self.portable and not self.path.exists(), "RESTORE_DESTINATION_NOT_EMPTY")
+        encrypted = self.read_ciphertext(source)
+        values = json.loads(self.protect(encrypted, decrypt=True))
+        require(isinstance(values, dict) and all(key in values for key in
+                ("client_id", "client_secret", "access", "refresh", "demo_login", "expires")),
+                "VAULT_RESTORE_SCHEMA_INVALID")
+        self.write_record(self.path, encrypted, replace=False)
+        require(self.load() == values, "VAULT_READ_AFTER_WRITE_FAILED")
+
     @contextmanager
     def locked(self):
+        check_private_dir(self.root)
+        path = self.root / "oauth.lock"
+        if os.name != "nt":
+            import fcntl
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "rb+") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Rejected("OAUTH_SESSION_ALREADY_RUNNING") from None
+                yield
+            return
         import msvcrt
-        self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / "oauth.lock").open("ab+") as handle:
+        with path.open("ab+") as handle:
             handle.seek(0)
             if not handle.read(1):
                 handle.write(b"\0")
@@ -129,11 +185,11 @@ def connect_token_endpoint():
             raise
 
 
-def exchange(config, *, code=None, refresh=None):
+def exchange(config, *, code=None, refresh=None, redirect=REDIRECT):
     require(bool(code) != bool(refresh), "TOKEN_GRANT_INVALID")
     params = {"client_id": config["client_id"], "client_secret": config["client_secret"]}
     if code:
-        params.update(grant_type="authorization_code", code=code, redirect_uri=REDIRECT)
+        params.update(grant_type="authorization_code", code=code, redirect_uri=redirect)
     else:
         params.update(grant_type="refresh_token", refresh_token=refresh)
     # http.client does not follow redirects or read proxy variables.
@@ -164,8 +220,12 @@ def exchange(config, *, code=None, refresh=None):
 
 
 class Callback(HTTPServer):
-    def __init__(self, state, finish, address=(HOST, PORT)):
+    def __init__(self, state, finish, address=(HOST, PORT), *, ingress=None, authorization_url=None):
         self.expected_state = state
+        self.authorization_url = authorization_url
+        self.ingress = ingress
+        self.session_cookie = None
+        self.started = False
         self.finish = finish
         self.complete = False
         self.failed = False
@@ -186,7 +246,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, status, text, *, location=None):
+    def reply(self, status, text, *, location=None, cookie=None):
         body = text.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -195,12 +255,22 @@ class CallbackHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if location:
             self.send_header("Location", location)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        require_host = f"{HOST}:{self.server.server_port}"
-        if self.headers.get("Host") != require_host:
+        local_host = f"{HOST}:{self.server.server_port}"
+        host = self.headers.get("Host")
+        if self.server.ingress:
+            matches = (host == self.server.ingress
+                       or (host in {local_host, f"localhost:{self.server.server_port}"}
+                           and self.headers.get("X-Forwarded-Host") == self.server.ingress
+                           and self.headers.get("X-Forwarded-Proto") == "https"))
+        else:
+            matches = host == local_host
+        if not matches:
             self.reply(400, "Unexpected callback host.")
             return
         try:
@@ -209,12 +279,31 @@ class CallbackHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.reply(400, "Invalid callback.")
             return
-        if cursor.path == "/harmonybot/oauth/complete" and self.server.complete:
+        if (cursor.path == START_PATH and not cursor.netloc and not cursor.query
+                and self.server.authorization_url and not self.server.started):
+            self.server.started = True
+            self.server.session_cookie = token_urlsafe(32)
+            cookie = f"{SESSION_COOKIE}={self.server.session_cookie}; Path=/harmonybot/oauth; HttpOnly; SameSite=Lax; Max-Age=300"
+            if self.server.ingress:
+                cookie += "; Secure"
+            self.reply(303, "Continue with cTrader.", location=self.server.authorization_url, cookie=cookie)
+            return
+        if cursor.path == RESULT_PATH and self.server.complete:
             self.reply(200, "Read-only Demo OAuth verified. Close this tab.")
             return
         if cursor.path != CALLBACK or cursor.netloc or self.server.complete or self.server.failed:
             self.reply(404, "Callback unavailable.")
             return
+        if self.server.authorization_url:
+            try:
+                cookie = SimpleCookie(self.headers.get("Cookie", ""))
+                supplied = cookie[SESSION_COOKIE].value if SESSION_COOKIE in cookie else ""
+            except CookieError:
+                supplied = ""
+            if not (self.server.session_cookie and supplied.isascii()
+                    and compare_digest(supplied, self.server.session_cookie)):
+                self.reply(400, "Use the same browser session that started authorization.")
+                return
         states = params.get("state", [])
         codes = params.get("code", [])
         if (len(states) != 1 or not states[0].isascii()
@@ -232,7 +321,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.reply(502, "OAuth verification failed. Check the local status.")
             return
         self.server.complete = True
-        self.reply(303, "OAuth verified.", location="/harmonybot/oauth/complete")
+        self.reply(303, "OAuth verified.", location=RESULT_PATH)
 
 
 def verify(config, token, output=None):
@@ -279,31 +368,78 @@ def health_check(vault):
 
 def owner_config():
     require(sys.stdin.isatty(), "OWNER_LOCAL_TERMINAL_REQUIRED")
-    config = {"client_id": getpass("cTrader Client ID: ").strip(),
-              "client_secret": getpass("cTrader Client Secret: ").strip(),
-              "demo_login": int(getpass("FxPro Demo login number: ").strip())}
+    config = {"client_id": hidden_input("cTrader Client ID: ").strip(),
+              "client_secret": hidden_input("cTrader Client Secret: ").strip(),
+              "demo_login": int(hidden_input("FxPro Demo login number: ").strip())}
     require(config["client_id"] and config["client_secret"] and config["demo_login"] > 0,
             "OWNER_APPLICATION_INPUTS_REQUIRED")
     return config
 
 
-def authorize(vault):
+def require_outside_git(path):
+    resolved = path.resolve()
+    require(not any((directory / ".git").exists() for directory in (resolved, *resolved.parents)),
+            "VAULT_MUST_BE_OUTSIDE_REPOSITORY")
+
+
+def callback_origin(mode):
+    if mode == "loopback":
+        return f"http://{HOST}:{PORT}", None
+    name = os.environ.get("CODESPACE_NAME", "")
+    domain = os.environ.get("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")
+    require(os.environ.get("CODESPACES") == "true" and domain == "app.github.dev"
+            and re.fullmatch(r"[a-z0-9-]{1,56}", name), "CODESPACE_PRIVATE_FORWARD_REQUIRED")
+    host = f"{name}-{PORT}.{domain}"
+    return f"https://{host}", host
+
+
+def check_private_forward(origin):
+    result = subprocess.run(
+        ["gh", "codespace", "ports", "--codespace", os.environ["CODESPACE_NAME"],
+         "--json", "sourcePort,visibility,browseUrl"],
+        capture_output=True, timeout=12, check=False,
+    )
+    require(result.returncode == 0, "CODESPACE_PORT_VISIBILITY_UNVERIFIED")
+    ports = json.loads(result.stdout)
+    require(any(row.get("sourcePort") == PORT and row.get("visibility") == "private"
+                and row.get("browseUrl", "").rstrip("/") == origin for row in ports),
+            "CODESPACE_PORT_NOT_PRIVATE_HTTPS")
+
+
+def open_owner_browser(url):
+    termux_browser = shutil.which("termux-open-url")
+    if termux_browser and "TERMUX_VERSION" in os.environ:
+        result = subprocess.run([termux_browser, url], capture_output=True, timeout=10)
+        require(result.returncode == 0, "OWNER_BROWSER_OPEN_FAILED")
+    else:
+        require(webbrowser.open(url, new=1), "OWNER_BROWSER_OPEN_FAILED")
+
+
+def authorize(vault, mode="loopback"):
     require(not vault.path.exists(), "EXISTING_VAULT_REQUIRES_OWNER_REVIEW")
     require(vault.protect(vault.protect(b"HarmonyBot DPAPI preflight"), decrypt=True)
             == b"HarmonyBot DPAPI preflight", "VAULT_PROBE_FAILED")
+    origin, ingress = callback_origin(mode)
+    redirect = origin + CALLBACK
     config = owner_config()
     state = token_urlsafe(32)
 
     def finish(code):
-        config.update(exchange(config, code=code))
+        if ingress:
+            check_private_forward(origin)
+        config.update(exchange(config, code=code, redirect=redirect))
         verify(config, config["access"])
         vault.save(config)
         require(vault.load() == config, "VAULT_READ_AFTER_WRITE_FAILED")
 
-    url = AUTHORIZE + "?" + urlencode({"client_id": config["client_id"], "redirect_uri": REDIRECT,
+    url = AUTHORIZE + "?" + urlencode({"client_id": config["client_id"], "redirect_uri": redirect,
                                        "scope": "accounts", "product": "web", "state": state})
-    with Callback(state, finish) as server:
-        require(webbrowser.open(url, new=1), "OWNER_BROWSER_OPEN_FAILED")
+    with Callback(state, finish, ingress=ingress, authorization_url=url) as server:
+        if ingress:
+            check_private_forward(origin)
+            print(json.dumps({"owner_browser_start": origin + START_PATH}), flush=True)
+        else:
+            open_owner_browser(origin + START_PATH)
         deadline = monotonic() + 180
         while not server.complete and not server.failed and monotonic() < deadline:
             server.handle_request()
@@ -327,23 +463,46 @@ def current(vault, *, force=False, exchanger=exchange):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("health-check", "playground-check", "authorize", "verify", "refresh", "sample"))
+    parser.add_argument("action", choices=("callback-uri", "health-check", "playground-check", "authorize", "verify", "refresh", "sample", "backup", "restore"))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--vault-dir", type=Path)
+    parser.add_argument("--callback", choices=("loopback", "codespaces"), default="loopback")
     args = parser.parse_args()
     try:
-        require(sys.platform == "win32" and os.environ.get("LOCALAPPDATA"), "WINDOWS_VAULT_HOST_REQUIRED")
-        require((args.output is not None) == (args.action == "sample"), "INVALID_ACTION_ARGUMENTS")
-        vault = Vault(Path(os.environ["LOCALAPPDATA"]) / "HarmonyBot" / "OpenAPI")
+        require((args.output is not None) == (args.action in {"sample", "backup"})
+                and (args.input is not None) == (args.action == "restore"), "INVALID_ACTION_ARGUMENTS")
+        if args.action == "callback-uri":
+            origin, _ = callback_origin(args.callback)
+            print(json.dumps({"redirect_uri": origin + CALLBACK}))
+            return 0
+        if sys.platform == "win32":
+            require(os.environ.get("LOCALAPPDATA"), "WINDOWS_LOCALAPPDATA_REQUIRED")
+            root = args.vault_dir or Path(os.environ["LOCALAPPDATA"]) / "HarmonyBot" / "OpenAPI"
+            vault = Vault(root)
+        else:
+            require(sys.platform.startswith("linux") or sys.platform == "android", "VAULT_PLATFORM_UNSUPPORTED")
+            require(os.environ.get("CODESPACES") != "true" or args.vault_dir is not None,
+                    "CODESPACE_PERSISTENT_VAULT_DIRECTORY_REQUIRED")
+            root = args.vault_dir or default_unix_root()
+            vault = Vault(root, portable_protector(), portable=True)
+        require_outside_git(root)
         with vault.locked():
-            if args.action == "health-check":
+            if args.action == "backup":
+                vault.backup(args.output)
+                receipt = {"status": "PASS", "encrypted_backup_written": True}
+            elif args.action == "restore":
+                vault.restore(args.input)
+                receipt = {"status": "PASS", "encrypted_backup_restored": True}
+            elif args.action == "health-check":
                 receipt = health_check(vault)
             elif args.action == "playground-check":
                 config = owner_config()
-                token = getpass("Playground Access Token: ").strip()
+                token = hidden_input("Playground Access Token: ").strip()
                 require(bool(token), "PLAYGROUND_ACCESS_TOKEN_REQUIRED")
                 receipt = verify(config, token)
             elif args.action == "authorize":
-                receipt = authorize(vault)
+                receipt = authorize(vault, args.callback)
             else:
                 config = current(vault, force=args.action == "refresh")
                 receipt = verify(config, config["access"], output=args.output)
@@ -351,7 +510,7 @@ def main():
                     receipt["rotated_pair_reopened"] = True
         print(json.dumps(receipt))
         return 0
-    except (Rejected, market.Rejected) as error:
+    except (Rejected, market.Rejected, VaultError) as error:
         print(json.dumps({"status": "BLOCKED", "stage": str(error)}))
     except Exception as error:
         print(json.dumps({"status": "BLOCKED", "stage": type(error).__name__}))
