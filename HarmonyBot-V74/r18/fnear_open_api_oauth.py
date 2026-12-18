@@ -11,10 +11,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-from secrets import token_urlsafe
+from secrets import randbelow, token_urlsafe
 import sys
 from tempfile import NamedTemporaryFile
-from time import monotonic, time
+from time import monotonic, sleep, time
 from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
@@ -112,6 +112,23 @@ class Vault:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def connect_token_endpoint():
+    # A retry before the HTTP request is sent cannot consume a code or rotate a token.
+    for attempt in range(3):
+        connection = http.client.HTTPSConnection(TOKEN_HOST, timeout=4)
+        try:
+            connection.connect()
+            return connection
+        except (TimeoutError, ConnectionRefusedError, ConnectionResetError):
+            connection.close()
+            if attempt == 2:
+                raise Rejected("TOKEN_ENDPOINT_UNREACHABLE") from None
+            sleep(0.25 * 2 ** attempt + randbelow(200) / 1000)
+        except OSError:
+            connection.close()
+            raise
+
+
 def exchange(config, *, code=None, refresh=None):
     require(bool(code) != bool(refresh), "TOKEN_GRANT_INVALID")
     params = {"client_id": config["client_id"], "client_secret": config["client_secret"]}
@@ -120,18 +137,23 @@ def exchange(config, *, code=None, refresh=None):
     else:
         params.update(grant_type="refresh_token", refresh_token=refresh)
     # http.client does not follow redirects or read proxy variables.
-    connection = http.client.HTTPSConnection(TOKEN_HOST, timeout=10)
+    connection = connect_token_endpoint()
     try:
         connection.request("GET" if code else "POST", "/apps/token?" + urlencode(params),
                            headers={"Accept": "application/json", "Cache-Control": "no-store"})
         with connection.getresponse() as response:
-            require(response.status == 200, "TOKEN_HTTP_FAILED")
+            require(response.status in (200, 400, 401), "TOKEN_HTTP_FAILED")
+            status = response.status
             raw = response.read(MAX_REPLY + 1)
             require(len(raw) <= MAX_REPLY, "TOKEN_RESPONSE_TOO_LARGE")
     finally:
         connection.close()
     result = json.loads(raw)
-    require(result.get("errorCode") is None and str(result.get("tokenType", "")).lower() == "bearer",
+    upstream_error = str(result.get("errorCode") or result.get("error") or "").upper()
+    if upstream_error in {"INVALID_GRANT", "INVALID_TOKEN", "ACCESS_TOKEN_INVALID", "CH_ACCESS_TOKEN_INVALID"}:
+        raise Rejected("OAUTH_REAUTHORIZATION_REQUIRED")
+    require(status == 200 and not upstream_error
+            and str(result.get("tokenType", "")).lower() == "bearer",
             "TOKEN_RESPONSE_REJECTED")
     access = result.get("accessToken")
     replacement = result.get("refreshToken")
@@ -236,6 +258,25 @@ def verify(config, token, output=None):
                 "environment": "Demo", "symbol": market.SYMBOL, "symbol_id": symbol_id, "digits": digits}
 
 
+def health_check(vault):
+    require(vault.protect(vault.protect(b"HarmonyBot health probe"), decrypt=True)
+            == b"HarmonyBot health probe", "VAULT_PROBE_FAILED")
+    connection = connect_token_endpoint()
+    connection.close()
+    import websockets
+    from websockets.sync.client import connect
+    require(websockets.__version__ == "16.0", "WEBSOCKET_VERSION_MISMATCH")
+    with connect(market.DEMO, proxy=None, open_timeout=8, close_timeout=2,
+                 max_size=4 * 1024 * 1024):
+        pass
+    receipt = {"status": "PASS", "demo_transport": "PASS", "token_endpoint_tls": "PASS",
+               "local_vault_probe": "PASS", "vault_record_exists": vault.path.is_file()}
+    if vault.path.is_file():
+        remaining = vault.load()["expires"] - int(time())
+        receipt["expiry"] = "refresh_due" if remaining <= 60 else "valid"
+    return receipt
+
+
 def owner_config():
     require(sys.stdin.isatty(), "OWNER_LOCAL_TERMINAL_REQUIRED")
     config = {"client_id": getpass("cTrader Client ID: ").strip(),
@@ -286,7 +327,7 @@ def current(vault, *, force=False, exchanger=exchange):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("playground-check", "authorize", "verify", "refresh", "sample"))
+    parser.add_argument("action", choices=("health-check", "playground-check", "authorize", "verify", "refresh", "sample"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
@@ -294,7 +335,9 @@ def main():
         require((args.output is not None) == (args.action == "sample"), "INVALID_ACTION_ARGUMENTS")
         vault = Vault(Path(os.environ["LOCALAPPDATA"]) / "HarmonyBot" / "OpenAPI")
         with vault.locked():
-            if args.action == "playground-check":
+            if args.action == "health-check":
+                receipt = health_check(vault)
+            elif args.action == "playground-check":
                 config = owner_config()
                 token = getpass("Playground Access Token: ").strip()
                 require(bool(token), "PLAYGROUND_ACCESS_TOKEN_REQUIRED")
