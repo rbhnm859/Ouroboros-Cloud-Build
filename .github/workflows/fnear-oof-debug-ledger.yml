@@ -1,0 +1,94 @@
+name: FNEAR OOF debug sealed action ledger
+on:
+  push:
+    branches: [research/fnear-oof-native-tick-20261230]
+    paths: ['.github/workflows/fnear-oof-debug-ledger.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Verify debug-only diff and compile
+        run: |
+          set -euo pipefail
+          git diff --check 012949deb33512c17ba8e58412484b29360dc34c HEAD
+          git diff --exit-code 012949deb33512c17ba8e58412484b29360dc34c HEAD -- HarmonyBot-V71/src/HarmonyBotV71.cs HarmonyBot-V73/V73_RESEARCH_CUSTODY.json
+          python -m py_compile HarmonyBot-V71/tools/fnear_oof_debug.py
+          dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --nologo
+          mkdir -p "$RUNNER_TEMP/algos"
+          mapfile -t a < <(find HarmonyBot-V71/bin/Release -name '*.algo' -type f)
+          test "${#a[@]}" -eq 1
+          cp "${a[0]}" "$RUNNER_TEMP/algos/Debug.algo"
+          python -c 'import os,json,hashlib,pathlib; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"algos"; (p/"manifest.json").write_text(json.dumps({"commit":os.environ["GITHUB_SHA"],"sha256":hashlib.sha256((p/"Debug.algo").read_bytes()).hexdigest()}))'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-compiled-algo
+          path: ${{ runner.temp }}/algos
+          retention-days: 7
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debug-compiled-algo
+          path: ${{ runner.temp }}/algos
+      - name: Verify complete short no-capital debug ledger
+        env:
+          OOF_YEAR: 2020
+          DATA_MODE: m1
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: python HarmonyBot-V71/tools/fnear_oof_debug.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-smoke-report
+          path: ${{ runner.temp }}/debug-report
+          retention-days: 30
+  annual:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        year: [2021, 2022, 2023]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: debug-compiled-algo
+          path: ${{ runner.temp }}/algos
+      - name: Execute fixed annual M1 debug evidence run
+        env:
+          OOF_YEAR: ${{ matrix.year }}
+          DATA_MODE: m1
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        run: python HarmonyBot-V71/tools/fnear_oof_debug.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-annual-Y${{ matrix.year }}
+          path: ${{ runner.temp }}/debug-report
+          retention-days: 30

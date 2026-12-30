@@ -74,8 +74,9 @@ namespace cAlgo.Robots
             _equityPeak = Account.Equity;
             if (EnableV73FnearResearch)
             {
+                FnearDebugOpen();
                 _fnearStarted = true;
-                Print("[FNEAR-START] mode=NO_CAPITAL signal=M15");
+                FnearEvidence("[FNEAR-START] mode=NO_CAPITAL signal=M15");
                 return;
             }
 
@@ -252,7 +253,7 @@ namespace cAlgo.Robots
                 if (EnableV73FnearResearch)
                 {
                     _fnearErrors++;
-                    Print("[FNEAR-ERROR] stage=ONBAR type={0}", ex.GetType().Name);
+                    FnearEvidence("[FNEAR-ERROR] stage=ONBAR type={0}", ex.GetType().Name);
                     Stop();
                     return;
                 }
@@ -279,7 +280,7 @@ namespace cAlgo.Robots
                 if (EnableV73FnearResearch)
                 {
                     _fnearErrors++;
-                    Print("[FNEAR-ERROR] stage=ONTICK type={0}", ex.GetType().Name);
+                    FnearEvidence("[FNEAR-ERROR] stage=ONTICK type={0}", ex.GetType().Name);
                     Stop();
                     return;
                 }

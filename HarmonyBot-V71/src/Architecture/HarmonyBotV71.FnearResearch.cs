@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.IO;
 using cAlgo.API;
 
 namespace cAlgo.Robots
@@ -10,6 +11,33 @@ namespace cAlgo.Robots
     {
         [Parameter("V73 FNEAR No-Capital Research", DefaultValue = false)]
         public bool EnableV73FnearResearch { get; set; }
+
+        [Parameter("FNEAR Debug Evidence File (Backtest Only)", DefaultValue = false)]
+        public bool EnableFnearDebugEvidence { get; set; }
+
+        private StreamWriter _fnearDebugWriter;
+        private void FnearDebugOpen()
+        {
+            if (!EnableFnearDebugEvidence) return;
+            if (!IsBacktesting || !EnableV73FnearResearch || TradingEnabled)
+                throw new InvalidOperationException("Debug evidence requires no-capital backtest");
+            _fnearDebugWriter = new StreamWriter("fnear-oof-debug-v1.log", false, new System.Text.UTF8Encoding(false), 65536);
+        }
+
+        private void FnearEvidence(string message)
+        {
+            if (_fnearDebugWriter == null) Print(message);
+            else _fnearDebugWriter.WriteLine(message);
+        }
+
+        private void FnearEvidence(string format, params object[] args)
+            => FnearEvidence(string.Format(CultureInfo.InvariantCulture, format, args));
+
+        private void FnearDebugClose()
+        {
+            _fnearDebugWriter?.Dispose();
+            _fnearDebugWriter = null;
+        }
 
         private bool _fnearStarted;
         private int _fnearErrors, _fnearTerminals, _fnearBars;
@@ -152,7 +180,7 @@ namespace cAlgo.Robots
                     };
                     _v72Hcog.Add(opportunity.Id, opportunity);
                     V73FnearCount(family, "REGISTERED");
-                    Print(FormattableString.Invariant($"[FNEAR-HYPOTHESIS] event={group.Key} legacy_event={V73EventIdentityKey(signal)} hypothesis={hypothesis} primary={primary} family={family} event_at={DateTime.SpecifyKind(signal.CompletionTime, DateTimeKind.Utc):o} first_seen={firstSeen:o} observed_at={now:o} available_at={now:o} expiry={opportunity.OverallExpiryUtc:o} d={signal.D.Price:R} prz_low={signal.PrzLow:R} prz_high={signal.PrzHigh:R} invalidation={signal.StructuralInvalidation:R}"));
+                    FnearEvidence(FormattableString.Invariant($"[FNEAR-HYPOTHESIS] event={group.Key} legacy_event={V73EventIdentityKey(signal)} hypothesis={hypothesis} primary={primary} family={family} event_at={DateTime.SpecifyKind(signal.CompletionTime, DateTimeKind.Utc):o} first_seen={firstSeen:o} observed_at={now:o} available_at={now:o} expiry={opportunity.OverallExpiryUtc:o} d={signal.D.Price:R} prz_low={signal.PrzLow:R} prz_high={signal.PrzHigh:R} invalidation={signal.StructuralInvalidation:R}"));
                 }
             }
         }
@@ -215,7 +243,7 @@ namespace cAlgo.Robots
             opportunity.Active = false;
             _fnearTerminals++;
             V73FnearCount(opportunity.Family, reason);
-            Print("[FNEAR-TERMINAL] event={0} hypothesis={1} family={2} stage={3} reason={4} utc={5:o}",
+            FnearEvidence("[FNEAR-TERMINAL] event={0} hypothesis={1} family={2} stage={3} reason={4} utc={5:o}",
                 opportunity.FnearEventId, opportunity.SetupKey, opportunity.Family, opportunity.State, reason, Server.Time.ToUniversalTime());
         }
 
@@ -225,8 +253,9 @@ namespace cAlgo.Robots
                 V73FnearRetire(opportunity, "CENSORED");
             V74R18Seal();
             foreach (var stage in _fnearFunnel.OrderBy(k => k.Key, StringComparer.Ordinal))
-                Print("[FNEAR-FUNNEL] {0} count={1}", stage.Key, stage.Value);
-            Print(FormattableString.Invariant($"[FNEAR-END] events={_fnearPrimary.Count} hypotheses={_fnearHypotheses.Count} terminals={_fnearTerminals} registered={_v74R18Registered} resolved={_v74R18Resolved} nofill={_v74R18NoFill} censored={_v74R18Censored} divergence={_v74R18Divergence} errors={_fnearErrors} bars={_fnearBars} first={_fnearFirstBar:o} last={_fnearLastBar:o} capital=false"));
+                FnearEvidence("[FNEAR-FUNNEL] {0} count={1}", stage.Key, stage.Value);
+            FnearEvidence(FormattableString.Invariant($"[FNEAR-END] events={_fnearPrimary.Count} hypotheses={_fnearHypotheses.Count} terminals={_fnearTerminals} registered={_v74R18Registered} resolved={_v74R18Resolved} nofill={_v74R18NoFill} censored={_v74R18Censored} divergence={_v74R18Divergence} errors={_fnearErrors} bars={_fnearBars} first={_fnearFirstBar:o} last={_fnearLastBar:o} capital=false"));
+            FnearDebugClose();
         }
     }
 }
