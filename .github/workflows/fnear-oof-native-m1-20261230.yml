@@ -1,4 +1,4 @@
-name: FNEAR OOF annual M1 fallback pair
+name: FNEAR OOF annual M1 evidence forensics
 on:
   push:
     branches: [research/fnear-oof-native-tick-20261230]
@@ -10,7 +10,7 @@ jobs:
   native-oof:
     if: github.ref_name == 'research/fnear-oof-native-tick-20261230'
     runs-on: ubuntu-24.04
-    timeout-minutes: 130
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -257,7 +257,7 @@ jobs:
                   cmd=[*docker[:2],"--cidfile",str(cidfile),*docker[2:],"--mount",f"type=bind,src={algos},dst=/algos,readonly","--mount",f"type=bind,src={dest},dst=/work","--mount",f"type=bind,src={cache},dst=/cache",IMAGE,"backtest",f"/algos/{arm}.algo",*auth,*flags]
                   with logpath.open("w",encoding="utf-8") as logfile:
                       try:
-                          proc=subprocess.run(cmd,stdout=logfile,stderr=subprocess.STDOUT,timeout=3600)
+                          proc=subprocess.run(cmd,stdout=logfile,stderr=subprocess.STDOUT,timeout=1200)
                           rc=proc.returncode
                       except subprocess.TimeoutExpired:
                           rc=124
@@ -284,6 +284,45 @@ jobs:
                       ending=report["main"].get("endEquity",report["main"].get("endingEquity"))
                       if not(type(trades) is int and trades==0 and type(ending) in (int,float) and math.isfinite(ending)):raise ValueError("zero capital report")
                       record["report_verified"]=True;record["capital_trades"]=trades
+                      # Aggregate-only forensic scan; does not confer validation.
+                      diagnostic=Counter()
+                      fam=Counter()
+                      event_ids=set()
+                      keys=set()
+                      rs0=[]
+                      rrs0=[]
+                      seal_counts={}
+                      outcome_ids=set()
+                      with logpath.open(encoding="utf-8",errors="replace") as stream:
+                          for line in stream:
+                              for tag in ("FNEAR-HYPOTHESIS","FNEAR-OUTCOME","FNEAR-END","V74-R18-OUTCOME","V74-R18-SUMMARY","V73-UNIVERSE-SUMMARY","V73-EVENT-FIRST-SUMMARY"):
+                                  if "["+tag+"] " not in line:continue
+                                  if arm=="FNEAR" and not tag.startswith("FNEAR"):continue
+                                  if arm=="Control" and tag.startswith("FNEAR"):continue
+                                  diagnostic[tag]+=1
+                                  try:
+                                      row=fields(line.split("["+tag+"] ",1)[1])
+                                      if tag=="FNEAR-HYPOTHESIS":
+                                          event_ids.add(row["event"]);keys.add(row["hypothesis"])
+                                          family=row["family"]
+                                          if re.fullmatch(r"[A-Za-z0-9_-]{1,32}",family):fam[family]+=1
+                                      if tag in {"FNEAR-END","V74-R18-SUMMARY","V73-UNIVERSE-SUMMARY","V73-EVENT-FIRST-SUMMARY"}:
+                                          for k in ("events","hypotheses","terminals","registered","resolved","nofill","censored","divergence","errors","bars","independentDetected","przTouched","causalProofs","closedOutcomes","abcdPrimitive","coreOverlapObserved","rawEvents","selectedEvents"):
+                                              if k in row and re.fullmatch(r"[0-9]+",row[k]):seal_counts[tag+"|"+k]=int(row[k])
+                                      if tag in {"FNEAR-OUTCOME","V74-R18-OUTCOME"}:
+                                          uid=row["action"] if tag=="FNEAR-OUTCOME" else (row["setup"],row["source"],row["route"])
+                                          if uid in outcome_ids:diagnostic["duplicate_outcome"]+=1;continue
+                                          outcome_ids.add(uid)
+                                          if row["cause"] in SETTLED and row.get("executed","").lower()=="true":
+                                              v=float(row["net_r"]);rr0=float(row["fill_rr"] if tag=="FNEAR-OUTCOME" else row["planned_rr"])
+                                              if not math.isfinite(v) or not math.isfinite(rr0):raise ValueError("nonfinite")
+                                              rs0.append(v);rrs0.append(rr0)
+                                              if arm=="Control":event_ids.add(row["setup"])
+                                              elif "event" in row:diagnostic["settled_with_event"]+=1
+                                  except (KeyError,ValueError,TypeError):
+                                      diagnostic["parse_error"]+=1
+                      p0=sum(v for v in rs0 if v>0);n0=-sum(v for v in rs0 if v<0)
+                      record["unvalidated_diagnostic"]={"marker_counts":dict(diagnostic),"seal_counts":seal_counts,"distinct_event_or_setup_ids":len(event_ids),"distinct_hypothesis_ids":len(keys),"family_hypotheses":dict(fam),"raw_settled_outcome_metrics":{"N":len(rs0),"WR":sum(v>0 for v in rs0)/len(rs0) if rs0 else None,"MeanR":sum(rs0)/len(rs0) if rs0 else None,"PF_R":p0/n0 if n0 else None,"AvgRR":sum(rrs0)/len(rrs0) if rrs0 else None},"note":"Unvalidated emitted action rows; not annual or basket performance if strict validation fails."}
                       if arm=="FNEAR":
                           with logpath.open(encoding="utf-8",errors="replace") as stream:
                               actions,supply=read_oof_fnear(stream,(start,end),year)
@@ -326,6 +365,12 @@ jobs:
                       record["status"]="PASS"
                   except Exception as exc:
                       record["failure_type"]=type(exc).__name__
+                      # Report only static validator messages, never arbitrary source values.
+                      import traceback
+                      record["validator_location"]=[{"function":f.name,"line":f.lineno} for f in traceback.extract_tb(exc.__traceback__) if f.filename=="<stdin>"]
+                      known_messages=["expected UTC evidence","duplicate evidence field","invalid common R inputs","invalid executable risk or cost","OOF year not registered","FNEAR runtime error","evidence after FNEAR seal","invalid FNEAR startup","missing FNEAR startup","invalid FNEAR hypothesis provenance","inconsistent event origin","hypothesis resurrected terminal event","mismatched hypothesis identity","invalid or duplicate hypothesis terminal","action outside causal window","duplicate action or action after hypothesis terminal","duplicate or unregistered action result","invalid FNEAR outcome interval","FNEAR runtime divergence","unknown cause or execution state","invalid resolved fill economics","invalid executable quote sides or fill RR","FNEAR native/common R mismatch","unexecuted or unresolved action carries realized R","missing or inconsistent FNEAR seal","missing or out-of-window observed bars","inconsistent FNEAR primary","zero capital report","nonfinite","native runtime error","control duplicate or divergence","control outside window","control metrics invalid","control seal"]
+                      if type(exc) is ValueError and str(exc) in known_messages:record["failure_reason"]=str(exc)
+                      if type(exc) is KeyError and len(exc.args)==1 and exc.args[0] in ("event","hypothesis","action","primary","decision","exit","setup","source","route","schema","registered","resolved","net_r","family","cause","executed","planned_rr","fill_rr","observed_at","utc","first","last","dir","bar_close","expiry","available_at","first_seen","event_at","nofill","censored","divergence","errors","terminals","bars","independentDetected","przTouched","causalProofs","closedOutcomes","abcdPrimitive","coreOverlapObserved","rawEvents","selectedEvents"):record["missing_known_field"]=exc.args[0]
                       record["evidence_status"]="FAIL"
               summary["status"]="NATIVE_OOF_DIAGNOSTIC_COMPLETE" if len(summary["arms"])==2 and all(x["status"]=="PASS" for x in summary["arms"].values()) else "FAIL"
           
