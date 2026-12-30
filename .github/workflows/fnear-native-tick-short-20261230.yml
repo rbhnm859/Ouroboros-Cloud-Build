@@ -1,0 +1,136 @@
+name: FNEAR native tick short research
+on:
+  push:
+    branches: [research/fnear-native-tick-short-20261230]
+    paths: ['.github/workflows/fnear-native-tick-short-20261230.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  native:
+    if: github.ref_name == 'research/fnear-native-tick-short-20261230'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 012949deb33512c17ba8e58412484b29360dc34c
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: v73-fnear-release-012949deb33512c17ba8e58412484b29360dc34c
+          run-id: '48705335530'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/algos
+      - name: Execute fixed Demo-only native Tick diagnostic
+        env:
+          CTRADER_CTID: ${{ secrets.CTRADER_CTID }}
+          CTRADER_PASSWORD: ${{ secrets.CTRADER_PASSWORD }}
+          CTRADER_ACCOUNT: ${{ secrets.CTRADER_ACCOUNT }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, sys, json, hashlib, tempfile, re, math
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime
+          sys.path.insert(0, "HarmonyBot-V71/tools")
+          from probe_v73_r4 import IMAGE, native
+          from v74_fnear_bound import read_fnear, fields, utc, SETTLED, ERRORS
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / "fnear-diagnostic"
+          out.mkdir(exist_ok=True)
+          summary = {"scope":"UNSEALED_NATIVE_TICK_SHORT_RESEARCH", "window_utc":["2020-07-13T00:00:00Z","2020-07-15T00:00:00Z"],"artifact_id":16483377679,"source":"012949deb33512c17ba8e58412484b29360dc34c","image":IMAGE,"promotion_gate":False,"trading_enabled":False,"arms":{},"status":"BLOCKED"}
+          def save():
+              (out/"summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+              print(json.dumps(summary, allow_nan=False), flush=True)
+          def require(ok, stage):
+              if not ok:
+                  summary["blocked_stage"] = stage
+                  raise RuntimeError(stage)
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          def metrics(rs):
+              pos = sum(x for x in rs if x>0)
+              neg = -sum(x for x in rs if x<0)
+              return {"N_resolved_actions":len(rs),"MeanR":sum(rs)/len(rs) if rs else None,"WR":sum(x>0 for x in rs)/len(rs) if rs else None,"PF_R":pos/neg if neg else None}
+          start, end = map(utc, summary["window_utc"])
+          try:
+              algos = root / "algos"
+              for fn, sha in {"Control.algo":"16ea3488105dbdaa83b111f834037ebc2e62ccbfc24d71464fdbcff96832dbe0","FNEAR.algo":"d07a7df9f993d58f76d24eded9d145164391eb5d4867dd03f2ccfdea2eedf9cf","SOURCE_SHA":"d0231d089db6ba750a7ea5d30257a7ca2942f4b76aeac35102fe80f5fbf0c8da"}.items():
+                  require((algos/fn).exists() and digest(algos/fn)==sha,"artifact_hash")
+              summary["artifact_verified"]=True
+              ctid,pwd,account=(os.environ.get(k) for k in ("CTRADER_CTID","CTRADER_PASSWORD","CTRADER_ACCOUNT"))
+              require(all((ctid,pwd,account)),"cli_credentials_missing")
+              with tempfile.TemporaryDirectory(prefix="fnear-native-") as tmp:
+                  work=Path(tmp)
+                  pw=work/"password"
+                  with os.fdopen(os.open(pw,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),"w") as f:
+                      f.write(pwd)
+                  docker=["docker","run","--rm","--mount",f"type=bind,src={pw},dst=/password,readonly"]
+                  auth=[f"--ctid={ctid}","--pwd-file=/password"]
+                  rc, stdout, _=native([*docker,IMAGE,"accounts",*auth],timeout=75)
+                  try:
+                      matches=[x for x in json.loads(stdout) if account in (str(x.get("Id")),str(x.get("Number")))]
+                  except (ValueError,TypeError,AttributeError):
+                      matches=[]
+                  require(rc==0 and len(matches)==1,"demo_account_auth")
+                  a=matches[0]
+                  require(str(a.get("Broker","")).lower()=="fxpro" and a.get("Live") is False and a.get("DepositCurrency")=="USD" and str(a.get("Leverage"))=="500","fxpro_demo_usd_500")
+                  summary["demo_verified"]=True
+                  auth.append(f"--account={a['Number']}")
+                  cache=work/"cache"; cache.mkdir()
+                  flags=["--symbol=XAUUSD","--period=m1","--start=13/07/2020 00:00","--end=14/07/2020 23:59","--data-mode=ticks","--data-dir=/cache","--balance=10000","--commission=35","--spread=1","--SymbolName=XAUUSD","--TradingEnabled=false","--EnableV73OpportunityUniverse=true","--EnableV74R18OutcomeResearch=true","--EnableV71ExpansionExecution=false","--EnableV74ExternalPolicy=false","--EnableV74EmbeddedPolicy=false","--MinimumNetRR=2","--MaxSpreadPips=60","--MinStopLossPips=10","--RoundTurnCommissionPips=0.5","--SlippageStressPips=0.3","--V71ExpansionTtlM15Bars=16","--EvaluationStartUtcIso=2020-07-13T00:00:00Z","--report-json=/work/report.json","--exit-on-stop"]
+                  for arm in ("Control","FNEAR"):
+                      dest=work/arm;dest.mkdir()
+                      cmd=[*docker,"--mount",f"type=bind,src={algos},dst=/algos,readonly","--mount",f"type=bind,src={dest},dst=/work","--mount",f"type=bind,src={cache},dst=/cache",IMAGE,"backtest",f"/algos/{arm}.algo",*auth,*flags]
+                      if arm=="FNEAR":cmd.append("--EnableV73FnearResearch=true")
+                      rc,log,_=native(cmd,timeout=230)
+                      record={"exit":rc,"report_verified":False,"native_status":"FAIL","evidence_status":"NOT VERIFIED"}
+                      summary["arms"][arm]=record
+                      try:
+                          report=json.loads((dest/"report.json").read_text(encoding="utf-8-sig"))
+                          trades=report["tradeStatistics"]["totalTrades"]["all"]
+                          ending=report["main"].get("endEquity",report["main"].get("endingEquity"))
+                          record["report_verified"]=type(trades) is int and trades==0 and type(ending) in (int,float) and math.isfinite(ending)
+                          record["capital_trades"]=trades if type(trades) is int else None
+                      except (OSError,ValueError,KeyError,TypeError):
+                          pass
+                      if rc!=0 or not record["report_verified"] or any(e.lower() in log.lower() for e in ERRORS):
+                          continue
+                      record["native_status"]="PASS"
+                      try:
+                          if arm=="FNEAR":
+                              actions,supply=read_fnear(log.splitlines(),(start,utc("2020-07-14T23:59:59.999999Z")))
+                              record.update(evidence_status="PASS",supply=supply,action_metrics=metrics([a[4] for a in actions]))
+                          else:
+                              rs=[]; causes=Counter(); seen=set()
+                              for line in log.splitlines():
+                                  if "[V74-R18-OUTCOME] " not in line:continue
+                                  row=fields(line.split("[V74-R18-OUTCOME] ",1)[1])
+                                  key=(row["setup"],row["source"],row["route"])
+                                  if key in seen or row["schema"]!="V74_R18_OUTCOME_V1" or row["cause"]=="RUNTIME_DIVERGENCE":raise ValueError()
+                                  seen.add(key)
+                                  if not start<=utc(row["decision"])<end or not start<=utc(row["exit"])<end:raise ValueError()
+                                  causes[row["cause"]]+=1
+                                  if row["executed"]=="true" and row["cause"] in SETTLED:
+                                      value=float(row["net_r"])
+                                      if not math.isfinite(value):raise ValueError()
+                                      rs.append(value)
+                              record.update(evidence_status="UNSEALED_CONTROL_NATIVE_ONLY",outcome_count=len(seen),action_causes=dict(causes),native_action_metrics=metrics(rs))
+                      except (ValueError,KeyError,TypeError,OverflowError):
+                          record["evidence_status"]="FAIL"
+                  summary["status"]="NATIVE_DIAGNOSTIC_COMPLETE" if all(v["native_status"]=="PASS" for v in summary["arms"].values()) and summary["arms"]["FNEAR"]["evidence_status"]=="PASS" and summary["arms"]["Control"]["evidence_status"]=="UNSEALED_CONTROL_NATIVE_ONLY" else "FAIL"
+          except Exception as exc:
+              summary["failure_type"]=type(exc).__name__
+          finally:
+              save()
+          sys.exit(0 if summary["status"]=="NATIVE_DIAGNOSTIC_COMPLETE" else 1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fnear-native-tick-short-summary
+          path: ${{ runner.temp }}/fnear-diagnostic/summary.json
+          retention-days: 7
+          if-no-files-found: warn
