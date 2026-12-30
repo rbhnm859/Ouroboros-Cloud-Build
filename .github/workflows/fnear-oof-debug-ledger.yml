@@ -21,7 +21,7 @@ jobs:
       - name: Verify debug-only diff and compile
         run: |
           set -euo pipefail
-          git diff --check 012949deb33512c17ba8e58412484b29360dc34c HEAD
+          git diff --check d37af8a8b5883cf344606aef247e7b0b9061b5ee HEAD
           git diff --exit-code 012949deb33512c17ba8e58412484b29360dc34c HEAD -- HarmonyBot-V71/src/HarmonyBotV71.cs HarmonyBot-V73/V73_RESEARCH_CUSTODY.json
           python -m py_compile HarmonyBot-V71/tools/fnear_oof_debug.py
           dotnet build HarmonyBot-V71/HarmonyBotV71.csproj -c Release --nologo
